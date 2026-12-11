@@ -1,0 +1,411 @@
+//! Instruction-group tests. Each program was assembled with the ESP32
+//! toolchain and linked at 0x40080000; it starts with a jump over a literal
+//! pool (0x12345678, 0x9abcdef0, 0x3ffb0000, 0x7f800000) to 0x40080014.
+
+use super::*;
+use crate::cpu::{ps, sr};
+use crate::mem::Memory;
+use crate::periph::Peripherals;
+
+const BASE: u32 = 0x4008_0000;
+const DRAM: u32 = 0x3FFB_0000;
+const TEST_VECBASE: u32 = 0x4008_1000;
+
+const ALU: &[u8] = &[
+    0x06, 0x04, 0x00, 0x00, 0x78, 0x56, 0x34, 0x12, 0xf0, 0xde, 0xbc, 0x9a, 0x00, 0x00, 0xfb, 0x3f,
+    0x00, 0x00, 0x80, 0x7f, 0x22, 0xaf, 0xfb, 0x6c, 0x03, 0x5c, 0xf4, 0x4a, 0x52, 0x62, 0xc2, 0x80,
+    0x72, 0xd2, 0x7f, 0x20, 0x84, 0x90, 0x20, 0x94, 0xe0, 0x20, 0xa0, 0x60, 0x20, 0xb1, 0x60, 0x20,
+    0xc4, 0x10, 0x20, 0xd4, 0x20, 0x20, 0xe4, 0x30, 0x0b, 0xf4,
+];
+
+const SHIFT: &[u8] = &[
+    0x06, 0x04, 0x00, 0x00, 0x78, 0x56, 0x34, 0x12, 0xf0, 0xde, 0xbc, 0x9a, 0x00, 0x00, 0xfb, 0x3f,
+    0x00, 0x00, 0x80, 0x7f, 0x21, 0xfc, 0xff, 0x31, 0xfc, 0xff, 0x00, 0x48, 0x40, 0x30, 0x42, 0x81,
+    0x52, 0xa0, 0x04, 0x00, 0x15, 0x40, 0x00, 0x62, 0xa1, 0x00, 0x05, 0x40, 0x30, 0x70, 0x91, 0x30,
+    0x80, 0xb1, 0x10, 0x92, 0x01, 0x30, 0xa4, 0x21, 0x30, 0xbc, 0x41, 0x30, 0xc4, 0x74, 0xd0, 0xf2,
+    0x40, 0xe0, 0xe3, 0x40,
+];
+
+const MULDIV: &[u8] = &[
+    0x06, 0x04, 0x00, 0x00, 0x78, 0x56, 0x34, 0x12, 0xf0, 0xde, 0xbc, 0x9a, 0x00, 0x00, 0xfb, 0x3f,
+    0x00, 0x00, 0x80, 0x7f, 0x22, 0xaf, 0xf9, 0x32, 0xa0, 0x03, 0x30, 0x42, 0x82, 0x30, 0x52, 0xa2,
+    0x30, 0x62, 0xb2, 0x30, 0x72, 0xd2, 0x30, 0x82, 0xf2, 0x30, 0x92, 0xc2, 0x30, 0xa2, 0xe2, 0xb2,
+    0xa0, 0x01, 0x10, 0xbb, 0x01, 0xc2, 0xaf, 0xff, 0xc0, 0xdb, 0xd2, 0xc0, 0xeb, 0xf2, 0x30, 0xf2,
+    0xd1,
+];
+
+const DIVZERO: &[u8] = &[
+    0x06, 0x04, 0x00, 0x00, 0x78, 0x56, 0x34, 0x12, 0xf0, 0xde, 0xbc, 0x9a, 0x00, 0x00, 0xfb, 0x3f,
+    0x00, 0x00, 0x80, 0x7f, 0x22, 0xa0, 0x01, 0x32, 0xa0, 0x00, 0x30, 0x42, 0xc2,
+];
+
+const MEM: &[u8] = &[
+    0x06, 0x04, 0x00, 0x00, 0x78, 0x56, 0x34, 0x12, 0xf0, 0xde, 0xbc, 0x9a, 0x00, 0x00, 0xfb, 0x3f,
+    0x00, 0x00, 0x80, 0x7f, 0x21, 0xfe, 0xff, 0x32, 0xaf, 0xfe, 0x32, 0x62, 0x01, 0x32, 0x42, 0x08,
+    0x32, 0x52, 0x06, 0x42, 0x22, 0x01, 0x52, 0x02, 0x08, 0x62, 0x92, 0x06, 0x72, 0x12, 0x06, 0x81,
+    0xf6, 0xff, 0x98, 0x12,
+];
+
+const BRANCH: &[u8] = &[
+    0x06, 0x04, 0x00, 0x00, 0x78, 0x56, 0x34, 0x12, 0xf0, 0xde, 0xbc, 0x9a, 0x00, 0x00, 0xfb, 0x3f,
+    0x00, 0x00, 0x80, 0x7f, 0x22, 0xa0, 0x05, 0x32, 0xa0, 0x05, 0xa2, 0xa0, 0x00, 0x37, 0x12, 0x02,
+    0xa2, 0xa0, 0x01, 0xcc, 0x1a, 0xa2, 0xca, 0x02, 0x27, 0xe2, 0x02, 0xa2, 0xca, 0x04, 0xb6, 0x02,
+    0x02, 0xa2, 0xca, 0x08, 0x42, 0xaf, 0xff, 0x26, 0x04, 0x02, 0xa2, 0xca, 0x10, 0x27, 0xa3, 0x02,
+    0xa2, 0xca, 0x20, 0x17, 0x62, 0x02, 0xa2, 0xca, 0x40, 0xf0, 0x20, 0x00,
+];
+
+const LOOP: &[u8] = &[
+    0x06, 0x04, 0x00, 0x00, 0x78, 0x56, 0x34, 0x12, 0xf0, 0xde, 0xbc, 0x9a, 0x00, 0x00, 0xfb, 0x3f,
+    0x00, 0x00, 0x80, 0x7f, 0x22, 0xa0, 0x00, 0x32, 0xa0, 0x03, 0x76, 0x83, 0x02, 0x22, 0xc2, 0x05,
+    0x42, 0xa0, 0x00, 0x76, 0x94, 0x02, 0x22, 0xc2, 0x64, 0xf0, 0x20, 0x00,
+];
+
+const CALL: &[u8] = &[
+    0x06, 0x04, 0x00, 0x00, 0x78, 0x56, 0x34, 0x12, 0xf0, 0xde, 0xbc, 0x9a, 0x00, 0x00, 0xfb, 0x3f,
+    0x00, 0x00, 0x80, 0x7f, 0x62, 0xa0, 0x0b, 0x95, 0x00, 0x00, 0x60, 0x76, 0x20, 0x06, 0x02, 0x00,
+    0x36, 0x21, 0x00, 0x22, 0xc2, 0x01, 0x90, 0x00, 0x00, 0xf0, 0x20, 0x00,
+];
+
+const S32C1I: &[u8] = &[
+    0x06, 0x04, 0x00, 0x00, 0x78, 0x56, 0x34, 0x12, 0xf0, 0xde, 0xbc, 0x9a, 0x00, 0x00, 0xfb, 0x3f,
+    0x00, 0x00, 0x80, 0x7f, 0x21, 0xfe, 0xff, 0x32, 0xa0, 0x07, 0x32, 0x62, 0x00, 0x30, 0x0c, 0x13,
+    0x42, 0xa0, 0x09, 0x42, 0xe2, 0x00, 0x52, 0xa0, 0x01, 0x52, 0xe2, 0x00, 0x62, 0x22, 0x00,
+];
+
+const FP: &[u8] = &[
+    0x06, 0x04, 0x00, 0x00, 0x78, 0x56, 0x34, 0x12, 0xf0, 0xde, 0xbc, 0x9a, 0x00, 0x00, 0xfb, 0x3f,
+    0x00, 0x00, 0x80, 0x7f, 0x22, 0xa0, 0x03, 0x00, 0x02, 0xca, 0x32, 0xa0, 0x02, 0x10, 0x13, 0xca,
+    0x10, 0x20, 0x2a, 0x00, 0x42, 0x9a, 0x30, 0x31, 0xfa, 0x00, 0x03, 0x4b, 0x51, 0xf9, 0xff, 0x50,
+    0x45, 0xfa, 0x00, 0x64, 0x9a, 0x60, 0x50, 0xfa, 0x00, 0x75, 0xea, 0x40, 0x82, 0xfa, 0x30, 0x60,
+    0x0a, 0x40, 0x96, 0xfa,
+];
+
+const TIMER: &[u8] = &[
+    0x06, 0x04, 0x00, 0x00, 0x78, 0x56, 0x34, 0x12, 0xf0, 0xde, 0xbc, 0x9a, 0x00, 0x00, 0xfb, 0x3f,
+    0x00, 0x00, 0x80, 0x7f, 0x22, 0xa0, 0x00, 0xf0, 0x20, 0x00, 0xf0, 0x20, 0x00, 0xf0, 0x20, 0x00,
+    0xf0, 0x20, 0x00, 0xf0, 0x20, 0x00, 0xf0, 0x20, 0x00, 0xf0, 0x20, 0x00, 0xf0, 0x20, 0x00,
+];
+
+const RSIL: &[u8] = &[
+    0x06, 0x04, 0x00, 0x00, 0x78, 0x56, 0x34, 0x12, 0xf0, 0xde, 0xbc, 0x9a, 0x00, 0x00, 0xfb, 0x3f,
+    0x00, 0x00, 0x80, 0x7f, 0x20, 0x63, 0x00, 0x30, 0xe6, 0x03, 0x42, 0xa0, 0x40, 0x40, 0xe4, 0x13,
+    0x52, 0xa1, 0x23, 0x50, 0xd1, 0x61, 0x60, 0xd1, 0x03,
+];
+
+struct Machine {
+    cpu: Cpu,
+    bus: Bus,
+    end: u32,
+}
+
+impl Machine {
+    fn new(program: &[u8]) -> Machine {
+        let mut bus = Bus::new(Memory::new(4 << 20).unwrap(), Peripherals::new());
+        bus.mem.load(BASE, program).unwrap();
+
+        let mut cpu = Cpu::new();
+        cpu.pc = BASE;
+        cpu.ps = ps::WOE;
+        cpu.vecbase = TEST_VECBASE;
+        cpu.set_a(1, DRAM + 0x8000);
+        Machine {
+            cpu,
+            bus,
+            end: BASE + program.len() as u32,
+        }
+    }
+
+    fn step(&mut self) -> i32 {
+        self.cpu.window_hazard_refresh();
+        step_dispatch(&mut self.cpu, &mut self.bus, &mut NoHooks)
+    }
+
+    /// Run to the end of the program.
+    fn run(&mut self) -> &mut Machine {
+        for _ in 0..1000 {
+            if self.cpu.pc == self.end {
+                return self;
+            }
+            assert_eq!(self.step(), 0, "stopped at {:#010x}", self.cpu.pc);
+        }
+        panic!("program did not finish; pc {:#010x}", self.cpu.pc);
+    }
+
+    fn a(&self, n: u32) -> u32 {
+        self.cpu.a(n)
+    }
+}
+
+#[test]
+fn alu() {
+    let mut m = Machine::new(ALU);
+    m.run();
+
+    let expected: [(u32, i32); 14] = [
+        (2, -5),
+        (3, -32),
+        (4, 95),
+        (5, 90),
+        (6, -133),
+        (7, 0x7EFB),
+        (8, 185),
+        (9, 385),
+        (10, 5),
+        (11, 5),
+        (12, 0x5B),
+        (13, -1),
+        (14, 0x5F ^ -5),
+        (15, 94),
+    ];
+    for (reg, value) in expected {
+        assert_eq!(m.a(reg), value as u32, "a{reg}");
+    }
+}
+
+#[test]
+fn shifts() {
+    let mut m = Machine::new(SHIFT);
+    m.run();
+
+    assert_eq!(m.a(4), 0x789A_BCDE, "src");
+    assert_eq!(m.a(6), 0x2345_6780, "sll");
+    assert_eq!(m.a(7), 0x09AB_CDEF, "srl");
+    assert_eq!(m.a(8), 0xF9AB_CDEF, "sra");
+    assert_eq!(m.a(9), 0, "slli 31");
+    assert_eq!(m.a(10), 0xF9AB_CDEF, "srai");
+    assert_eq!(m.a(11), 0x0009_ABCD, "srli");
+    assert_eq!(m.a(12), 0xEF, "extui");
+    assert_eq!(m.a(13), 3, "nsau");
+    // flexe's NSA returns the leading-zero count of the sign-normalized
+    // value, one more than the ISA's redundant-sign-bit count.
+    assert_eq!(m.a(14), 1, "nsa");
+}
+
+#[test]
+fn multiply_divide() {
+    let mut m = Machine::new(MULDIV);
+    m.run();
+
+    assert_eq!(m.a(4), -21i32 as u32, "mull");
+    assert_eq!(m.a(5), 2, "muluh");
+    assert_eq!(m.a(6), u32::MAX, "mulsh");
+    assert_eq!(m.a(7), -2i32 as u32, "quos");
+    assert_eq!(m.a(8), -1i32 as u32, "rems");
+    assert_eq!(m.a(9), 0x5555_5553, "quou");
+    assert_eq!(m.a(10), 0, "remu");
+    assert_eq!(m.a(13), 0x8000_0000, "quos INT_MIN / -1");
+    assert_eq!(m.a(14), 0, "rems INT_MIN / -1");
+    assert_eq!(m.a(15), -21i32 as u32, "mul16s");
+}
+
+#[test]
+fn divide_by_zero_raises() {
+    let mut m = Machine::new(DIVZERO);
+    for _ in 0..4 {
+        m.step();
+    }
+
+    assert_eq!(m.cpu.exccause, exccause::DIVIDE_BY_ZERO);
+    assert_eq!(m.cpu.epc[0], 0x4008_001A);
+    assert_eq!(m.cpu.pc, TEST_VECBASE + vecofs::KERNEL_EXC);
+    assert!(ps::excm(m.cpu.ps));
+    assert_eq!(m.a(4), 0, "destination untouched");
+}
+
+#[test]
+fn loads_and_stores() {
+    let mut m = Machine::new(MEM);
+    m.run();
+
+    assert_eq!(m.a(4), 0xFFFF_FFFE, "l32i");
+    assert_eq!(m.a(5), 0xFE, "l8ui");
+    assert_eq!(m.a(6), 0xFFFF_FFFE, "l16si");
+    assert_eq!(m.a(7), 0xFFFE, "l16ui");
+    assert_eq!(m.a(8), 0x9ABC_DEF0, "l32r");
+    assert_eq!(m.a(9), 0xFFFF_FFFE, "l32i.n");
+    assert_eq!(m.bus.read32(DRAM + 8), 0xFE);
+}
+
+#[test]
+fn branches() {
+    let mut m = Machine::new(BRANCH);
+    m.run();
+    assert_eq!(m.a(10), 2, "only the untaken bnez.n falls through");
+}
+
+#[test]
+fn zero_overhead_loops() {
+    let mut m = Machine::new(LOOP);
+    m.run();
+
+    assert_eq!(
+        m.a(2),
+        15,
+        "LOOP runs its body 3 times; LOOPNEZ with 0 skips it"
+    );
+    assert_eq!(m.cpu.lcount, 0);
+}
+
+#[test]
+fn windowed_call_and_return() {
+    let mut m = Machine::new(CALL);
+    m.run();
+
+    assert_eq!(m.a(6), 12, "callee's a2 is the caller's a6");
+    assert_eq!(m.a(7), 12);
+    assert_eq!(m.cpu.windowbase, 0);
+    assert_eq!(m.cpu.windowstart, 1);
+    assert_eq!(m.a(1), DRAM + 0x8000, "caller's stack pointer");
+}
+
+#[test]
+fn s32c1i_compare_and_swap() {
+    let mut m = Machine::new(S32C1I);
+    m.run();
+
+    assert_eq!(m.a(4), 7, "swap succeeded: old value returned");
+    assert_eq!(m.a(5), 9, "swap failed: current value returned");
+    assert_eq!(m.a(6), 9, "only the first swap stored");
+}
+
+#[test]
+fn floating_point() {
+    let mut m = Machine::new(FP);
+    m.run();
+
+    assert_eq!(m.a(4), 3, "trunc.s");
+    assert_eq!(m.cpu.br & 1, 1, "olt.s");
+    assert_eq!(m.a(6), 0x8000_0000, "trunc.s of +inf, as x86 converts it");
+    assert_eq!(
+        m.a(7),
+        0xFFFF_FFFD,
+        "utrunc.s of -3.0, through a 64-bit conversion"
+    );
+    assert_eq!(m.a(8), 3.0f32.to_bits());
+    assert_eq!(m.a(9), 4.0f32.to_bits());
+}
+
+#[test]
+fn ccompare_interrupt_is_taken_at_retire() {
+    let mut m = Machine::new(TIMER);
+    m.cpu.intenable = 1 << 6;
+    sr_write(&mut m.cpu, &mut m.bus, sr::CCOMPARE0, 4);
+
+    for _ in 0..4 {
+        assert_eq!(m.step(), 0);
+    }
+    assert_eq!(m.cpu.exccause, exccause::LEVEL1_INT);
+    assert_eq!(m.cpu.epc[0], 0x4008_001D, "after j, movi and two nops");
+    assert_eq!(m.cpu.pc, TEST_VECBASE + vecofs::KERNEL_EXC);
+
+    // Writing CCOMPARE acknowledges the line.
+    sr_write(&mut m.cpu, &mut m.bus, sr::CCOMPARE0, 1000);
+    assert_eq!(m.cpu.interrupt & (1 << 6), 0);
+}
+
+#[test]
+fn special_registers() {
+    let mut m = Machine::new(RSIL);
+    m.cpu.ps = ps::WOE | ps::EXCM | 0xF;
+    m.run();
+
+    assert_eq!(m.a(2), ps::WOE | ps::EXCM | 0xF, "rsil returns the old PS");
+    assert_eq!(m.a(3), ps::WOE | ps::EXCM | 3);
+    assert_eq!(m.cpu.intenable, 0x40);
+    assert_eq!(m.a(5), 0, "xsr returns the old value");
+    assert_eq!(m.a(6), 0x123);
+}
+
+#[test]
+fn live_window_access_overflows() {
+    // movi a8, 1 at 0x40080014, with the window two frames up still live.
+    let mut m = Machine::new(&[
+        0x06, 0x04, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x82, 0xa0, 0x01,
+    ]);
+    m.step();
+    m.cpu.windowstart = 0b101;
+
+    assert_eq!(m.step(), 0);
+    // Window 2's frame size comes from the distance to the next live
+    // window (0, fourteen away), so it spills as a 12-register frame.
+    assert_eq!(m.cpu.pc, TEST_VECBASE + vecofs::WINDOW_OVERFLOW12);
+    assert_eq!(m.cpu.epc[0], 0x4008_0014);
+    assert_eq!(ps::owb(m.cpu.ps), 0);
+    assert!(ps::excm(m.cpu.ps));
+    assert_eq!(m.cpu.windowbase, 2);
+    assert_eq!(m.a(0), 0, "the instruction did not execute");
+}
+
+#[test]
+fn canonical_window_vectors_are_recognized() {
+    let mut m = Machine::new(&[0]);
+    assert!(!window_vectors_are_canonical(&mut m.bus, TEST_VECBASE));
+
+    for (offset, code) in window::CANONICAL_VECTORS {
+        m.bus.mem.load(TEST_VECBASE + offset, code).unwrap();
+    }
+    assert!(window_vectors_are_canonical(&mut m.bus, TEST_VECBASE));
+    m.cpu.vecbase = TEST_VECBASE;
+    assert_eq!(
+        canonical_window_vector(&m.cpu, &mut m.bus, TEST_VECBASE + vecofs::WINDOW_UNDERFLOW8),
+        Some((8, true))
+    );
+    assert_eq!(
+        canonical_window_vector(&m.cpu, &mut m.bus, TEST_VECBASE + vecofs::WINDOW_OVERFLOW12),
+        Some((12, false))
+    );
+}
+
+/// MOVI.N a2, 0; MOVI.N a3, 15; WDTLB a3, a2 (region 0 illegal); MOVI.N
+/// a4, 7; then `access` on a4 through a2 (address 0).
+fn null_access(access: [u8; 2]) -> Vec<u8> {
+    let mut code = vec![0x0C, 0x02, 0x0C, 0xF3, 0x30, 0xE2, 0x50, 0x0C, 0x74];
+    code.extend_from_slice(&access);
+    code
+}
+const L32I_N_A4_A2: [u8; 2] = [0x48, 0x02];
+const S32I_N_A4_A2: [u8; 2] = [0x49, 0x02];
+/// The access's PC in [`null_access`].
+const NULL_ACCESS_PC: u32 = BASE + 9;
+
+#[test]
+fn null_load_raises_load_prohibited() {
+    let mut m = Machine::new(&null_access(L32I_N_A4_A2));
+    for _ in 0..5 {
+        m.step();
+    }
+
+    assert_eq!(m.bus.dtlb[0], crate::bus::REGION_ILLEGAL);
+    assert_eq!(m.cpu.exccause, exccause::LOAD_PROHIBITED);
+    assert_eq!(m.cpu.excvaddr, 0);
+    assert_eq!(m.cpu.epc[0], NULL_ACCESS_PC);
+    assert_eq!(m.cpu.pc, TEST_VECBASE + vecofs::KERNEL_EXC);
+    assert_eq!(m.a(4), 7, "destination untouched");
+}
+
+#[test]
+fn null_store_raises_store_prohibited() {
+    let mut m = Machine::new(&null_access(S32I_N_A4_A2));
+    for _ in 0..5 {
+        m.step();
+    }
+
+    assert_eq!(m.cpu.exccause, exccause::STORE_PROHIBITED);
+    assert_eq!(m.cpu.excvaddr, 0);
+    assert_eq!(m.cpu.epc[0], NULL_ACCESS_PC);
+    assert_eq!(m.cpu.pc, TEST_VECBASE + vecofs::KERNEL_EXC);
+}
+
+#[test]
+fn null_access_without_region_protection_reads_zero() {
+    let mut m = Machine::new(&null_access(L32I_N_A4_A2));
+    m.bus.region_protection = false;
+    m.run();
+    assert_eq!(m.a(4), 0);
+    assert_eq!(m.bus.access_fault, None);
+
+    // At reset every region is accessible.
+    let mut m = Machine::new(&[0x0C, 0x02, 0x0C, 0x74, 0x48, 0x02]);
+    m.run();
+    assert_eq!(m.a(4), 0);
+}

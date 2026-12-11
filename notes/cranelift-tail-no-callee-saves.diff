@@ -1,0 +1,20 @@
+--- cranelift-codegen-0.138.1/src/isa/x64/abi.rs	2006-07-24 02:21:28.000000000 +0100
++++ cranelift-codegen-0.138.1.patched/src/isa/x64/abi.rs	2026-12-17 08:15:25.044420567 +0000
+@@ -913,7 +913,7 @@
+             // register restores" for this ABI (so as to work with
+             // Wasmtime).
+             (isa::CallConv::PreserveAll, true) => ALL_CLOBBERS,
+-            (isa::CallConv::Winch, _) => ALL_CLOBBERS,
++            (isa::CallConv::Winch, _) | (isa::CallConv::Tail, false) => ALL_CLOBBERS,
+             (isa::CallConv::SystemV, _) => SYSV_CLOBBERS,
+             (isa::CallConv::WindowsFastcall, false) => WINDOWS_CLOBBERS,
+             (isa::CallConv::PreserveAll, _) => NO_CLOBBERS,
+@@ -947,7 +947,7 @@
+         let mut regs: Vec<Writable<RealReg>> = match call_conv {
+             // The `winch` calling convention doesn't have any callee-save
+             // registers.
+-            CallConv::Winch => vec![],
++            CallConv::Winch | CallConv::Tail => vec![],
+             CallConv::Fast | CallConv::SystemV | CallConv::Tail => regs
+                 .iter()
+                 .cloned()

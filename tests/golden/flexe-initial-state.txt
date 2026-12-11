@@ -1,0 +1,316 @@
+firmware e3b4c9c0134d4a9b68b0dc79daca05aca21ebcaedd3932b63da58f43239690c0
+backing sram 000b0000 84102908c17a1811d5ec55e2476d81f09cbb4fab2476f44831851795f68f1577
+backing rom 00080000 55175be0d5d954a4068d4f5c754d2b32989ec7bc3b937ecb216b2de660944bfe
+backing flash_data 00400000 c47e3fd81bb031c15bdbb7c990f7725cd64618554612b42d9b2cdcc4606f1fca
+backing flash_insn 00400000 c47e3fd81bb031c15bdbb7c990f7725cd64618554612b42d9b2cdcc4606f1fca
+backing rtc_fast 00002000 9f1dcbc35c350d6027f98be0f5c8b43b42ca52b7604459c0c42be3aa88913d47
+backing rtc_slow 00002000 86075ee78177b69400c0bacbaa1c8832fce7b21b0a49b9358522fa4e05ef5218
+backing psram 00400000 bb9f8df61474d25e71fa00722318cd387396ca1736605e1248821cc0de3d3af8
+map 3f400000 3f44ffff flash_data 00010000
+map 3f800000 3fbfffff psram 00000000
+map 3ff80000 3ff81fff rtc_fast 00000000
+map 3ff90000 3ff9ffff rom 00070000
+map 3ffa0000 3fffffff sram 00000000
+map 40000000 4006ffff rom 00000000
+map 40070000 400bffff sram 00060000
+map 400c0000 400c1fff rtc_fast 00000000
+map 400d0000 4017ffff flash_insn 00060000
+map 50000000 50001fff rtc_slow 00000000
+flash_usable_size 00400000
+cpu0.pc 40087690
+cpu0.ps 0004000f
+cpu0.windowbase 0
+cpu0.windowstart 00000001
+cpu0.vecbase 40000000
+cpu0.prid 0000cdcd
+cpu0.atomctl 00000028
+cpu0.configid0 c2bcfffe
+cpu0.configid1 1cc5fe96
+cpu0.ccount 00000000
+cpu0.next_timer_event ffffffff
+cpu0.running 1
+cpu0.seed_entry_link 1
+cpu0.pc_written 1
+cpu0.cycle_count 0
+cpu0.ar1 3ffe0000
+cpu0.int_level 1 1 1 1 1 1 1 1 1 1 1 3 1 1 7 3 5 1 1 2 2 2 3 3 4 4 5 3 4 3 4 5
+cpu1.pc 40000400
+cpu1.ps 0004000f
+cpu1.windowbase 0
+cpu1.windowstart 00000001
+cpu1.vecbase 40000000
+cpu1.prid 0000abab
+cpu1.atomctl 00000028
+cpu1.configid0 c2bcfffe
+cpu1.configid1 1cc5fe96
+cpu1.ccount 00000000
+cpu1.next_timer_event ffffffff
+cpu1.running 0
+cpu1.seed_entry_link 1
+cpu1.pc_written 1
+cpu1.cycle_count 0
+cpu1.ar1 3ffe8000
+cpu1.int_level 1 1 1 1 1 1 1 1 1 1 1 3 1 1 7 3 5 1 1 2 2 2 3 3 4 4 5 3 4 3 4 5
+hook 40007cf8 ets_write_char_uart
+hook 40007d54 ets_printf
+hook 40007d18 ets_install_putc1
+hook 40008534 ets_delay_us
+hook 40009a84 Cache_Read_Enable
+hook 40009ab8 Cache_Read_Disable
+hook 40009a14 Cache_Flush
+hook 40008658 ets_efuse_get_spiconfig
+hook 40008588 ets_get_detected_xtal_freq
+hook 4000824c software_reset
+hook 4000c2c8 memcpy
+hook 4000c44c memset
+hook 400014c0 strlen
+hook 4000ab7c roundup2
+hook 4000689c ets_set_appcpu_boot_addr
+hook 400081d4 rtc_get_reset_reason
+hook 40008550 ets_update_cpu_frequency_rom
+hook 4000855c ets_get_cpu_frequency
+hook 40007d28 ets_install_uart_printf
+hook 4000c3c0 memmove
+hook 4000c244 memchr
+hook 4000c260 memcmp
+hook 4000c1f4 bzero
+hook 40001274 strcmp
+hook 4000c5f4 strncmp
+hook 4000c53c strchr
+hook 40001708 strrchr
+hook 400013ac strcpy
+hook 400015d4 strncpy
+hook 4000c584 strlcpy
+hook 40001470 strlcat
+hook 4000c558 strcspn
+hook 4000c648 strspn
+hook 40002ed0 __popcountsi2
+hook 40002ef8 __popcountdi2
+hook 4000c7e8 __clzsi2
+hook 4000c7f0 __ctzsi2
+hook 4000c804 __ffssi2
+hook 4000cff8 __udivdi3
+hook 4000d280 __umoddi3
+hook 4000ca84 __divdi3
+hook 4000cd4c __moddi3
+hook 40004100 phy_get_romfuncs
+hook 40002f6c virtual_phy_romfunc
+hook 40002f88 virtual_phy_romfunc
+hook 40002fa4 virtual_phy_romfunc
+hook 40002fcc virtual_phy_romfunc
+hook 40003000 virtual_phy_romfunc
+hook 4000302c virtual_phy_romfunc
+hook 40003044 virtual_phy_romfunc
+hook 40003e3c virtual_phy_romfunc
+hook 40003060 virtual_phy_romfunc
+hook 400030b8 virtual_phy_romfunc
+hook 400030f8 virtual_phy_romfunc
+hook 4000312c virtual_phy_romfunc
+hook 400031a4 virtual_phy_romfunc
+hook 4000348c virtual_phy_romfunc
+hook 4000351c virtual_phy_romfunc
+hook 40003564 virtual_phy_romfunc
+hook 40003594 virtual_phy_romfunc
+hook 400035d0 virtual_phy_romfunc
+hook 400036b4 virtual_phy_romfunc
+hook 40003f98 virtual_phy_romfunc
+hook 4000401c virtual_phy_romfunc
+hook 40003710 virtual_phy_romfunc
+hook 40003734 virtual_phy_romfunc
+hook 40003760 virtual_phy_romfunc
+hook 400037f0 virtual_phy_romfunc
+hook 40003ac8 virtual_phy_romfunc
+hook 40003b70 virtual_phy_romfunc
+hook 4000404c virtual_phy_romfunc
+hook 40003bac virtual_phy_romfunc
+hook 400040b0 virtual_phy_romfunc
+hook 40003bdc virtual_phy_romfunc
+hook 40003c2c virtual_phy_romfunc
+hook 40003c78 virtual_phy_romfunc
+hook 40003d48 virtual_phy_romfunc
+hook 40003d90 virtual_phy_romfunc
+hook 40003db4 virtual_phy_romfunc
+hook 40003df4 virtual_phy_romfunc
+hook 40004110 virtual_phy_romfunc
+hook 40004148 virtual_phy_romfunc
+hook 40004168 virtual_phy_romfunc
+hook 400041a4 virtual_phy_romfunc
+hook 400041c0 virtual_phy_romfunc
+hook 400041fc virtual_phy_romfunc
+hook 40004270 virtual_phy_romfunc
+hook 40004334 virtual_phy_romfunc
+hook 40004374 virtual_phy_romfunc
+hook 400043c0 virtual_phy_romfunc
+hook 40004414 virtual_phy_romfunc
+hook 40004458 virtual_phy_romfunc
+hook 4000446c virtual_phy_romfunc
+hook 40004480 virtual_phy_romfunc
+hook 40004508 virtual_phy_romfunc
+hook 4000453c virtual_phy_romfunc
+hook 40004590 virtual_phy_romfunc
+hook 400045e0 virtual_phy_romfunc
+hook 40004638 virtual_phy_romfunc
+hook 40004680 virtual_phy_romfunc
+hook 400046e0 virtual_phy_romfunc
+hook 40004740 virtual_phy_romfunc
+hook 400047a8 virtual_phy_romfunc
+hook 400047f8 virtual_phy_romfunc
+hook 40004880 virtual_phy_romfunc
+hook 40004b44 virtual_phy_romfunc
+hook 40004ca8 virtual_phy_romfunc
+hook 40004cec virtual_phy_romfunc
+hook 40004d18 virtual_phy_romfunc
+hook 40004d8c virtual_phy_romfunc
+hook 40004dc0 virtual_phy_romfunc
+hook 40004df8 virtual_phy_romfunc
+hook 40004e10 virtual_phy_romfunc
+hook 40004ea4 virtual_phy_romfunc
+hook 4000506c virtual_phy_romfunc
+hook 4000510c virtual_phy_romfunc
+hook 40005154 virtual_phy_romfunc
+hook 400051c0 virtual_phy_romfunc
+hook 40005204 virtual_phy_romfunc
+hook 40005290 virtual_phy_romfunc
+hook 400052dc virtual_phy_romfunc
+hook 4000538c virtual_phy_romfunc
+hook 400054f0 virtual_phy_romfunc
+hook 40005514 virtual_phy_romfunc
+hook 40005590 virtual_phy_romfunc
+hook 400055c8 virtual_phy_romfunc
+hook 40005620 virtual_phy_romfunc
+hook 400058e4 virtual_phy_romfunc
+hook 40005a00 virtual_phy_romfunc
+hook 40005a68 virtual_phy_romfunc
+hook 40005b4c virtual_phy_romfunc
+hook 40005bbc virtual_phy_romfunc
+hook 40005ce0 virtual_phy_romfunc
+hook 40005d50 virtual_phy_romfunc
+hook 40005dec virtual_phy_romfunc
+hook 40005f64 virtual_phy_romfunc
+hook 40005fc8 virtual_phy_romfunc
+hook 40006004 virtual_phy_romfunc
+hook 40006058 virtual_phy_romfunc
+hook 400061cc virtual_phy_romfunc
+hook 40006268 virtual_phy_romfunc
+hook 40006290 virtual_phy_romfunc
+hook 400062a8 virtual_phy_romfunc
+hook 4000642c virtual_phy_romfunc
+hook 40006564 virtual_phy_romfunc
+hook 400065d4 virtual_phy_romfunc
+hook 4000662c virtual_phy_romfunc
+hook 4006fff0 virtual_phy_operation
+hook 40004148 rom_i2c_readReg
+hook 400041a4 rom_i2c_writeReg
+hook 400041c0 rom_i2c_readReg_Mask
+hook 400041fc rom_i2c_writeReg_Mask
+hook 40054298 btdm_r_import_rf_phy_func_p_get
+hook 40019af0 btdm_r_ip_func_p_get
+hook 4005427c btdm_r_modules_func_p_get
+hook 40054288 btdm_r_plf_func_p_set
+hook 40010004 btdm_r_btdm_option_data_p_get
+hook 4002f494 lc_default_state_tab_p_get
+hook 4002f488 lc_hci_cmd_handler_tab_p_get
+hook 40043f64 llcp_pdu_handler_tab_p_get
+hook 4004c920 llm_hci_cmd_handler_tab_p_get
+hook 40046058 llc_default_state_tab_p_get
+hook 4005425c lm_hci_cmd_handler_tab_p_get
+hook 40054268 lm_default_state_tab_p_get
+hook 40042358 llc_hci_cmd_handler_tab_p_get
+hook 4004e718 llm_default_state_tab_p_get
+hook 4001c198 lb_default_state_tab_p_get
+hook 4001c18c lb_hci_cmd_handler_tab_p_get
+hook 4003617c r_ld_acl_sniff
+hook 400185bc r_hci_send_2_host
+hook 4001cd54 r_lc_auth_cmp
+hook 4001c948 r_lc_init
+hook 400542c4 nvds_read
+hook 40054358 nvds_init_memory
+hook 4000681c intr_matrix_set
+hook 40009200 uart_tx_one_char
+hook 40009258 uart_tx_flush
+hook 40009028 uart_tx_switch
+hook 40009edc gpio_matrix_in
+hook 40009f0c gpio_matrix_out
+hook 40009fdc gpio_pad_select_gpio
+hook 4000a22c gpio_pad_pullup
+hook 400095a4 mmu_init
+hook 400095e0 cache_flash_mmu_set
+hook 400097f4 cache_sram_mmu_set
+hook 4000143c strdup
+hook 40001f44 _findenv_r
+hook 40056424 qsort
+hook 40056258 utoa
+hook 40056348 div
+hook 400566b4 itoa
+hook 40056678 __itoa
+hook 40058ef0 __ascii_wctomb
+hook 4000c518 strcat
+hook 40001e38 __sinit
+hook 40001e90 __sfp
+hook 40001118 __sread
+hook 40001150 __swrite
+hook 40001184 __sseek
+hook 400011b8 __sclose
+hook 40001fec _fclose_r
+hook 400020ac fclose
+hook 40001e08 __sfp_lock_acquire
+hook 40001e14 __sfp_lock_release
+hook 40001e20 __sinit_lock_acquire
+hook 40001e2c __sinit_lock_release
+hook 40001fbc _getenv_r
+hook 400591e0 __sflush_r
+hook 40059320 _fflush_r
+hook 40002590 __adddf3
+hook 400026e4 __subdf3
+hook 4006358c __muldf3
+hook 40002954 __divdf3
+hook 4000c938 __floatunsidf
+hook 4000c944 __floatsidf
+hook 4000c978 __floatundidf
+hook 4000c988 __floatdidf
+hook 4000c8b0 __floatundisf
+hook 4000c8c0 __floatdisf
+hook 40002ac4 __fixdfdi
+hook 40002a78 __fixdfsi
+hook 40002b30 __fixunsdfsi
+hook 40002b90 __truncdfsf2
+hook 40002c34 __extendsfdf2
+hook 400636a8 __nedf2
+hook 400636dc __gtdf2
+hook 40063704 __ledf2
+hook 40063768 __gedf2
+hook 40063790 __ltdf2
+hook 400637f4 __unorddf2
+hook 40064ae0 __bswapsi2
+hook 4000c818 __ashldi3
+hook 4000c830 __ashrdi3
+hook 4000c84c __lshrdi3
+hook 4005cfec esp_rom_crc32_le
+hook 4005d144 esp_crc8
+hook 4005ef30 tinfl_decompress
+hook 40062bc8 spi_flash_clk_cfg
+hook 40062a6c esp_rom_spiflash_attach
+hook 40008264 software_reset_cpu
+hook 40009b24 gpio_output_set
+hook 40009b5c gpio_output_set_high
+hook 40008208 set_rtc_memory_crc
+hook 4000bfdc _xtos_set_intlevel
+hook 400092d0 uart_rx_one_char
+hook 4000c728 __dummy_lock
+hook 4000c730 __dummy_lock_try
+hook 4005da7c esp_rom_md5_init
+hook 4005da9c esp_rom_md5_update
+hook 4005db1c esp_rom_md5_final
+hook 40001778 close
+hook 4000178c open
+hook 400017dc read
+hook 4000181c write
+hook 40080000 WindowOverflow4
+hook 40080040 WindowUnderflow4
+hook 40080080 WindowOverflow8
+hook 400800c0 WindowUnderflow8
+hook 40080100 WindowOverflow12
+hook 40080140 WindowUnderflow12
+hook 4008c6a0 newlib_memcmp
+hook 40094128 cpu_hal_set_watchpoint
+hook 4008a134 esp_timer_get_time

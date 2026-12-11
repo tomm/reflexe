@@ -1,0 +1,20 @@
+--- a/src/xtensa.c
++++ b/src/xtensa.c
+@@ -3146,12 +3146,17 @@
+ /* Per-instruction diagnostics: the PC-armed instruction trace, and publishing
+  * the current core for the memory watchpoints in memory.h. Out of line and
+  * cold, so the hot path pays a single predictable test of g_dbg_step_slow. */
++/* reflexe tools/flexe-trace: optional per-instruction observer, called
++ * before each interpreted step (diagnostic slow path only). */
++void (*g_flexe_trace_insn)(xtensa_cpu_t *cpu);
++
+ static __attribute__((noinline, cold))
+ void xtensa_dbg_step_trace(xtensa_cpu_t *cpu) {
+     static uint32_t ring[DBG_RING_MAX];
+     static unsigned ring_pos;
+     static uint32_t ring_prev;
+ 
++    if (g_flexe_trace_insn) g_flexe_trace_insn(cpu);
+     g_dbg_core = cpu->core_id;
+     /* FLEXE_RING: the last N control transfers, dumped when the trace fires.
+      * Keeping only non-sequential PCs turns a few dozen slots into thousands

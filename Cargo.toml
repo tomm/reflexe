@@ -1,0 +1,22 @@
+[package]
+name = "reflexe"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+# The cdylib stands in for flexe-vdp.so in the host emulator (agon::abi).
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+cranelift-codegen = "0.138"
+cranelift-frontend = "0.138"
+cranelift-jit = "0.138"
+cranelift-module = "0.138"
+cranelift-native = "0.138"
+crossbeam-channel = "0.5.17"
+md-5 = "0.10"
+region = "3.0.2"
+wasmtime-jit-icache-coherence = { package = "wasmtime-internal-jit-icache-coherence", version = "=51.0.1" }
+
+[dev-dependencies]
+sha2 = "0.10"
