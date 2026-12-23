@@ -2,6 +2,7 @@
 //! completes when its bytes would have left (or arrived) at the programmed
 //! sample rate; the completion runs as a device event on the shared timeline.
 
+use std::cell::Cell;
 use std::collections::VecDeque;
 
 use super::{EventSource, Peripherals};
@@ -76,6 +77,23 @@ const DESC_OWNER: u32 = 1 << 31;
 /// channels).
 pub type TxSink = Box<dyn FnMut(usize, &[u8], u32, u8, u8)>;
 
+/// A ring's descriptors come in a few lengths, one after another.
+const DESCRIPTOR_MEMOS: usize = 8;
+
+/// A result and what it was worked out from.
+type Memo<const N: usize> = Cell<([u32; N], u32)>;
+
+/// `work()`, or what it was last time if that was `from` the same.
+fn memo<const N: usize>(last: &Memo<N>, from: [u32; N], work: impl FnOnce() -> u32) -> u32 {
+    let (key, value) = last.get();
+    if key == from {
+        return value;
+    }
+    let value = work();
+    last.set((from, value));
+    value
+}
+
 pub struct Port {
     regs: [u32; (REG_FILE_SIZE / 4) as usize],
     apll_hz: u32,
@@ -92,6 +110,11 @@ pub struct Port {
     next_tx_cycle: u64,
     next_rx_cycle: u64,
     rx_fifo: VecDeque<u8>,
+    /// [`Port::sample_rate`]'s last answers, for RX and TX, and
+    /// [`Port::descriptor_cycles`]'s, by length. No rate is worked out from
+    /// all zeros.
+    rates: [Memo<4>; 2],
+    descriptors: [[Memo<3>; DESCRIPTOR_MEMOS]; 2],
 }
 
 impl Port {
@@ -121,6 +144,8 @@ impl Port {
             next_tx_cycle: 0,
             next_rx_cycle: 0,
             rx_fifo: VecDeque::new(),
+            rates: Default::default(),
+            descriptors: Default::default(),
         }
     }
 
@@ -148,6 +173,18 @@ impl Port {
     }
 
     fn sample_rate(&self, tx: bool) -> u32 {
+        let frame = self.bits_per_sample(tx) * self.channel_count(tx);
+        let lcd = self.reg(CONF2) & (CONF2_LCD_EN | CONF2_LCD_TX_WRX2);
+        let from = [
+            self.reg(CLKM_CONF),
+            self.reg(SAMPLE_RATE),
+            frame << 16 | lcd,
+            self.apll_hz,
+        ];
+        memo(&self.rates[tx as usize], from, || self.divide_clock(tx))
+    }
+
+    fn divide_clock(&self, tx: bool) -> u32 {
         let clkm = self.reg(CLKM_CONF);
         let num = match clkm & 0xFF {
             0 => 4,
@@ -185,13 +222,18 @@ impl Port {
     /// takes.
     fn descriptor_cycles(&self, tx: bool, len: u32) -> u32 {
         let bytes_per_frame = self.bits_per_sample(tx).div_ceil(8) * self.channel_count(tx);
-        let bytes_per_second = self.sample_rate(tx) as u64 * bytes_per_frame as u64;
-        let cycles = if bytes_per_second != 0 {
-            (len as u64 * 240_000_000).div_ceil(bytes_per_second)
-        } else {
-            100_000
-        };
-        cycles.clamp(1, i32::MAX as u64) as u32
+        let rate = self.sample_rate(tx);
+        let from = [rate, bytes_per_frame, len];
+        let n = (len.wrapping_mul(0x9E37_79B1) >> 29) as usize % DESCRIPTOR_MEMOS;
+        memo(&self.descriptors[tx as usize][n], from, || {
+            let bytes_per_second = rate as u64 * bytes_per_frame as u64;
+            let cycles = if bytes_per_second != 0 {
+                (len as u64 * 240_000_000).div_ceil(bytes_per_second)
+            } else {
+                100_000
+            };
+            cycles.clamp(1, i32::MAX as u64) as u32
+        })
     }
 }
 
@@ -656,6 +698,44 @@ impl Peripherals {
                 }
             }
             _ => s.regs[(off / 4) as usize] = val,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Descriptors' times are remembered by length: they are what a port that
+    /// remembers none works out, whatever else is set.
+    #[test]
+    fn remembered_descriptor_times_hold() {
+        let mut port = Port::new();
+        let mut seed = 0x2545_F491_4F6C_DD1D_u64;
+        for _ in 0..100_000 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let (what, value) = (seed >> 60, (seed >> 16) as u32);
+            match what {
+                0 => port.regs[(CLKM_CONF / 4) as usize] = value,
+                1 => port.regs[(SAMPLE_RATE / 4) as usize] = value,
+                2 => port.regs[(CONF2 / 4) as usize] = value,
+                3 => port.regs[(CONF / 4) as usize] = value,
+                4 => port.apll_hz = value,
+                _ => {
+                    // Often one of a few, as in a ring.
+                    let len = [640, 160, value & 0xFFC, 44][value as usize >> 30];
+                    let tx = value & 1 << 20 != 0;
+                    let fresh = Port {
+                        regs: port.regs,
+                        apll_hz: port.apll_hz,
+                        ..Port::new()
+                    };
+                    let time = fresh.descriptor_cycles(tx, len);
+                    assert_eq!(port.descriptor_cycles(tx, len), time, "{len} bytes");
+                }
+            }
         }
     }
 }

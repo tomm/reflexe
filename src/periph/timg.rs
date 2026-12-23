@@ -72,6 +72,73 @@ struct Lact {
     last_cycles: u64,
     tick_remainder: u64,
     level: bool,
+    wait: Wait,
+}
+
+/// What event passes need of LACT until its alarm. Counting up to a time and
+/// then on to another is counting to that one, so passes before the alarm
+/// only note how far they would have counted, with [`Lact::settle`] to do it
+/// before anything changes that it depends on.
+#[derive(Clone, Copy, Default)]
+struct Wait {
+    /// Counting to an earlier time fires no alarm. Zero: not looked ahead.
+    until: u64,
+    /// flexe has counted up to here.
+    passed: u64,
+    /// [`Peripherals::lact_rate`] while it does.
+    rate: u64,
+}
+
+impl Lact {
+    /// Count up to where flexe has, at the rate until then, and wait no more.
+    fn settle(&mut self) {
+        if self.wait.until == 0 {
+            return;
+        }
+        let elapsed = self.wait.passed - self.last_cycles;
+        self.last_cycles = self.wait.passed;
+        if self.wait.rate != 0 {
+            let (ticks, remainder) = apb_ticks(elapsed, self.tick_remainder, self.wait.rate);
+            self.tick_remainder = remainder;
+            self.counter = if self.config & LACT_INCREASE != 0 {
+                self.counter.wrapping_add(ticks)
+            } else {
+                self.counter.wrapping_sub(ticks)
+            };
+        }
+        self.wait = Wait::default();
+    }
+
+    /// The cycles until the alarm, at `rate`. A compare already passed does
+    /// not retrigger.
+    fn cycles_left(&self, rate: u64) -> Option<u64> {
+        let now = self.counter;
+        let increase = self.config & LACT_INCREASE != 0;
+        if (increase && self.alarm <= now) || (!increase && self.alarm >= now) {
+            return None;
+        }
+        let ticks = self.alarm.abs_diff(now);
+        Some(cycles_until(ticks, self.tick_remainder, rate))
+    }
+
+    /// Just counted up to `last_cycles`, at `rate`: look ahead to the alarm.
+    fn look_ahead(&mut self, rate: u64) {
+        let until = if rate == 0 || self.config & LACT_ALARM_EN == 0 {
+            u64::MAX
+        } else if self.tick_remainder >= rate {
+            // The rate has just gone up: ticks are due with no time passing.
+            0
+        } else {
+            // Past the alarm, the counter may yet come round to it.
+            let cycles = self.cycles_left(rate);
+            cycles.map_or(0, |n| self.last_cycles.saturating_add(n))
+        };
+        self.wait = Wait {
+            until,
+            passed: self.last_cycles,
+            rate,
+        };
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -187,10 +254,22 @@ impl Timg {
         }
     }
 
+    /// Count the LACTs up to where flexe has, so that the next look does as
+    /// flexe's would. Returns whether either was waiting.
+    #[cfg(test)]
+    pub fn settle_lacts(&mut self) -> bool {
+        let waiting = self.lact.iter().any(|l| l.wait.until != 0);
+        for lact in &mut self.lact {
+            lact.settle();
+        }
+        waiting
+    }
+
     /// Re-anchor the counters at the clock's time (flexe
     /// `periph_attach_cpus`).
     pub fn anchor(&mut self, cycles: u64) {
         for group in 0..2 {
+            self.lact[group].settle();
             self.lact[group].last_cycles = cycles;
             for timer in &mut self.group[group].timer {
                 timer.last_cycles = cycles;
@@ -452,15 +531,20 @@ impl Peripherals {
         ahead: u32,
     ) -> Option<u64> {
         let now = self.timg_clock.peek_ahead(self.ccounts(), core, ahead)?;
-        let lact = &self.timg.lact[group];
+        let rate = self.lact_rate(mem, group);
+        let settled;
+        let mut lact = &self.timg.lact[group];
+        if lact.wait.until != 0 && lact.wait.rate != rate {
+            let mut l = *lact;
+            l.settle();
+            settled = l;
+            lact = &settled;
+        }
+
         let mut value = lact.counter;
-        if lact.config & LACT_EN != 0 && self.timg_group_clocked(group) {
+        if rate != 0 {
             let elapsed = now.saturating_sub(lact.last_cycles);
-            let (ticks, _) = apb_ticks(
-                elapsed,
-                lact.tick_remainder,
-                cpu_mhz(mem) * lact_divider(lact),
-            );
+            let (ticks, _) = apb_ticks(elapsed, lact.tick_remainder, rate);
             value = if lact.config & LACT_INCREASE != 0 {
                 value.wrapping_add(ticks)
             } else {
@@ -470,20 +554,31 @@ impl Peripherals {
         Some(value)
     }
 
+    /// What LACT counts by: a tick for every this many of 80 per CPU cycle.
+    /// Zero if it does not count.
+    fn lact_rate(&self, mem: &Memory, group: usize) -> u64 {
+        let lact = &self.timg.lact[group];
+        if lact.config & LACT_EN == 0 || !self.timg_group_clocked(group) {
+            return 0;
+        }
+        cpu_mhz(mem) * lact_divider(lact)
+    }
+
     fn lact_sync_to(&mut self, mem: &Memory, group: usize, now: u64) {
-        let clocked = self.timg_group_clocked(group);
+        let rate = self.lact_rate(mem, group);
         let lact = &mut self.timg.lact[group];
+        if lact.wait.rate == rate {
+            lact.wait = Wait::default();
+        } else {
+            lact.settle();
+        }
         let elapsed = now.saturating_sub(lact.last_cycles);
         lact.last_cycles = now;
-        if lact.config & LACT_EN == 0 || !clocked {
+        if rate == 0 {
             return;
         }
 
-        let (mut ticks, remainder) = apb_ticks(
-            elapsed,
-            lact.tick_remainder,
-            cpu_mhz(mem) * lact_divider(lact),
-        );
+        let (mut ticks, remainder) = apb_ticks(elapsed, lact.tick_remainder, rate);
         lact.tick_remainder = remainder;
         if ticks == 0 {
             return;
@@ -534,6 +629,24 @@ impl Peripherals {
         self.timg_update_lact_irq(group);
     }
 
+    /// Whether counting LACT up to `now` finds no alarm due. It is then left
+    /// for later.
+    fn lact_waits(&mut self, mem: &Memory, group: usize, now: u64) -> bool {
+        let rate = self.lact_rate(mem, group);
+        let wait = &mut self.timg.lact[group].wait;
+        let waits = now < wait.until && rate == wait.rate;
+        if waits {
+            wait.passed = now;
+        }
+        waits
+    }
+
+    /// LACT has just been counted up to now: see how long it can wait.
+    fn lact_look_ahead(&mut self, mem: &Memory, group: usize) {
+        let rate = self.lact_rate(mem, group);
+        self.timg.lact[group].look_ahead(rate);
+    }
+
     pub(super) fn lact_next_fire(&mut self, mem: &Memory, core: usize) -> u32 {
         let mut best = u32::MAX as u64;
         for group in 0..2 {
@@ -548,23 +661,20 @@ impl Peripherals {
                 continue;
             }
 
-            let now = self.lact_counter(mem, group);
-            let lact = &self.timg.lact[group];
-            let increase = lact.config & LACT_INCREASE != 0;
-            // A compare already passed does not retrigger.
-            if (increase && lact.alarm <= now) || (!increase && lact.alarm >= now) {
-                continue;
-            }
-            let ticks = if increase {
-                lact.alarm - now
+            let now = self.timg_now();
+            let cycles = if self.lact_waits(mem, group, now) {
+                // It is enabled, so waiting is waiting for the alarm.
+                Some(self.timg.lact[group].wait.until - now)
             } else {
-                now - lact.alarm
+                self.lact_sync_to(mem, group, now);
+                let divider = lact_divider(&self.timg.lact[group]);
+                let cycles = self.timg.lact[group].cycles_left(cpu_mhz(mem) * divider);
+                self.lact_look_ahead(mem, group);
+                cycles
             };
-            let cycles = cycles_until(
-                ticks,
-                lact.tick_remainder,
-                cpu_mhz(mem) * lact_divider(lact),
-            );
+            let Some(cycles) = cycles else {
+                continue;
+            };
             let event = (self.cores[core].ccount as u64 + cycles).min(u32::MAX as u64);
             best = best.min(event);
         }
@@ -572,8 +682,12 @@ impl Peripherals {
     }
 
     pub(super) fn lact_eval_events(&mut self, mem: &Memory) {
+        let now = self.timg_now();
         for group in 0..2 {
-            self.lact_eval_irq(mem, group);
+            if !self.lact_waits(mem, group, now) {
+                self.lact_eval_irq(mem, group);
+                self.lact_look_ahead(mem, group);
+            }
         }
     }
 
@@ -704,6 +818,7 @@ impl Peripherals {
             0x074 => self.timg.lact[group].rtc = val,
             0x084 | 0x088 => {
                 let lact = &mut self.timg.lact[group];
+                lact.settle();
                 lact.alarm = if off == 0x084 {
                     (lact.alarm & !0xFFFF_FFFF) | val as u64
                 } else {
@@ -722,6 +837,7 @@ impl Peripherals {
             }
             0x094 => {
                 let lact = &mut self.timg.lact[group];
+                lact.settle();
                 lact.counter = lact.load;
                 lact.last_cycles = now;
                 lact.tick_remainder = 0;

@@ -348,7 +348,7 @@ pub(super) fn newlib_memcmp(cpu: &mut Cpu, bus: &mut Bus) -> i32 {
     cpu.set_a(base + 8, a8);
     cpu.set_a(base + 9, a9);
     cpu.set_a(base + 10, a10);
-    cpu.window_callsize[((wb + callinc) & 15) as usize] = callinc as u8;
+    cpu.ar.set_callsize(wb + callinc, callinc as u8);
     cpu.ps = (cpu.ps & !(0xF << ps::OWB_SHIFT)) | (wb << ps::OWB_SHIFT);
     link_return(cpu, return_link);
     cpu.pc_written = true;
@@ -409,7 +409,7 @@ pub(super) fn set_watchpoint(cpu: &mut Cpu, bus: &mut Bus) -> i32 {
     cpu.dbreaka[slot] = address;
     cpu.dbreakc[slot] = control;
 
-    cpu.window_callsize[((wb + 2) & 15) as usize] = 2;
+    cpu.ar.set_callsize(wb + 2, 2);
     cpu.ps = (cpu.ps & !(0xF << ps::OWB_SHIFT)) | (wb << ps::OWB_SHIFT);
     let link = cpu.a(8);
     link_return(cpu, link);
@@ -545,8 +545,8 @@ pub(super) fn lact_get_time(
     cpu.lbeg = reader + 37;
     cpu.lend = reader + 45;
     cpu.lcount = divider - lo_iteration;
-    cpu.window_callsize[((wb + 2) & 15) as usize] = 2;
-    cpu.window_callsize[((wb + 4) & 15) as usize] = 2;
+    cpu.ar.set_callsize(wb + 2, 2);
+    cpu.ar.set_callsize(wb + 4, 2);
     cpu.ps = (cpu.ps & !(0xF << ps::OWB_SHIFT)) | (((wb + 2) & 15) << ps::OWB_SHIFT);
     let a0 = cpu.a(8);
     cpu.pc = (cpu.pc & 0xC000_0000) | (a0 & 0x3FFF_FFFF);

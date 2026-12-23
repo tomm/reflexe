@@ -176,8 +176,8 @@ fn machine(seed: u64, code: &[u8]) -> Machine {
     cpu.pc = BASE;
     cpu.vecbase = VECBASE;
     cpu.ccount = rng.next() as u32 >> 2;
-    for a in cpu.ar.iter_mut() {
-        *a = match rng.below(7) {
+    for i in 0..64 {
+        cpu.ar[i] = match rng.below(7) {
             0 => rng.below(64),
             // In the code, for WSR.LEND.
             4 => BASE + rng.below(64),
@@ -234,7 +234,7 @@ fn full_state(m: &Machine) -> String {
          irq_check {} handoff {} intenable {:#x} scompare1 {:#x} next_event {:#x} running {} \
          hazard {} callsizes {:?} eps {:x?} ccompare {:x?} lbeg {:#x} lend {:#x}",
         State::of(c),
-        c.ar,
+        c.ar.all(),
         c.pc,
         c.prev_pc,
         c.pc_written,
@@ -258,7 +258,7 @@ fn full_state(m: &Machine) -> String {
         c.next_timer_event,
         c.running,
         c.window_hazard,
-        c.window_callsize,
+        c.ar.callsizes(),
         c.eps,
         c.ccompare,
         c.lbeg,
@@ -454,21 +454,24 @@ fn helper_setting_lend(lend: u32) {
     assert_eq!(jit_m.cpu.lcount, if lend == BASE + 3 { 1 } else { 2 });
 }
 
-/// ADDI.N a5, a5, 1; RETW.N, returning to itself with call size 1:
+/// ADDI.N a2, a2, 1; RETW.N, returning to itself with call size 1:
 /// WINDOWBASE walks down through 0 to the windows that wrap past the end of
 /// the register file (15..13), chaining all the way, so each block must
 /// find its registers where the window now lies.
 #[test]
 fn retw_chains_across_the_window_wrap() {
-    let code = [0x1B, 0x55, 0x1D, 0xF0].to_vec();
+    let code = [0x1B, 0x22, 0x1D, 0xF0].to_vec();
     let mut jit = Jit::new(&JitConfig::in_line()).unwrap();
     jit.threshold = 1;
     let mut machines = [machine(11, &code), machine(11, &code)];
     for m in &mut machines {
         let c = &mut m.cpu;
-        c.ar = [(1 << 30) | (BASE & 0x3FFF_FFFF); 64];
+        c.ar.set_all(&[(1 << 30) | (BASE & 0x3FFF_FFFF); 64]);
         c.windowbase = 3;
         c.windowstart = 0xFFFF;
+        // Windows are checked, or the chain would leave each RETW to the
+        // interpreter.
+        c.real_window_vectors = true;
         c.ps = ps::WOE;
         c.lcount = 0;
         c.interrupt = 0;
@@ -523,7 +526,7 @@ fn entry_updates_the_chain_guard() {
     for m in &mut machines {
         let cpu = &mut m.cpu;
         cpu.pc = c;
-        cpu.ar = [DRAM + 0x400; 64];
+        cpu.ar.set_all(&[DRAM + 0x400; 64]);
         cpu.windowbase = 0;
         cpu.windowstart = 1;
         cpu.ps = ps::WOE;
@@ -606,7 +609,7 @@ fn retw_updates_the_chain_guard() {
         }
         let cpu = &mut m.cpu;
         cpu.pc = c;
-        cpu.ar = [DRAM + 0x400; 64];
+        cpu.ar.set_all(&[DRAM + 0x400; 64]);
         cpu.windowbase = 0;
         cpu.windowstart = 1;
         cpu.ps = ps::WOE;
@@ -798,7 +801,7 @@ fn window_traps_case(interrupts: bool) {
         }
         let cpu = &mut m.cpu;
         cpu.pc = c;
-        cpu.ar = [DRAM + 0x800; 64];
+        cpu.ar.set_all(&[DRAM + 0x800; 64]);
         cpu.ar[1] = DRAM + 0xC00;
         cpu.windowbase = 0;
         cpu.windowstart = 1;
@@ -1527,7 +1530,7 @@ impl Program {
         }
 
         let cpu = &mut m.cpu;
-        cpu.ar = [DRAM + 0x4C00; 64];
+        cpu.ar.set_all(&[DRAM + 0x4C00; 64]);
         cpu.windowbase = 0;
         cpu.windowstart = 1;
         cpu.ps = ps::WOE;
@@ -1626,6 +1629,7 @@ fn random_programs_match_the_interpreter() {
 fn run_both(jit: &mut Jit, interp_m: &mut Machine, jit_m: &mut Machine, rounds: u32, room: u32) {
     for round in 0..rounds {
         let k = jit.run(&mut jit_m.cpu, &mut jit_m.bus, &mut NoHooks, room);
+        assert!(k <= room, "round {round}: {k} of {room}");
         if k == 0 {
             interp::step_dispatch(&mut jit_m.cpu, &mut jit_m.bus, &mut NoHooks);
         }
@@ -1643,7 +1647,7 @@ fn run_both(jit: &mut Jit, interp_m: &mut Machine, jit_m: &mut Machine, rounds: 
 fn quiet(seed: u64, code: &[u8]) -> Machine {
     let mut m = machine(seed, code);
     let cpu = &mut m.cpu;
-    cpu.ar = [DRAM + 0x400; 64];
+    cpu.ar.set_all(&[DRAM + 0x400; 64]);
     cpu.windowbase = 0;
     cpu.windowstart = 1;
     cpu.ps = ps::WOE;
@@ -1874,7 +1878,7 @@ fn skipped_event_passes(orbit: bool) {
                 c.misc[2] = 20_000 + rng.below(20_000);
                 c.ccompare[0] = start.wrapping_add(c.misc[2]);
                 c.seed_entry_link = false;
-                c.ar = [DRAM + 0x1000 + 0x2000 * core + 0x1800; 64];
+                c.ar.set_all(&[DRAM + 0x1000 + 0x2000 * core + 0x1800; 64]);
             }
             c
         });
@@ -1966,7 +1970,7 @@ fn skipped_event_passes(orbit: bool) {
                     c.epc[0],
                     c.interrupt,
                     c.next_timer_event,
-                    c.ar,
+                    c.ar.all(),
                     p.cores.each_ref().map(|link| link.lines),
                     [&p.event_clock, &p.timg_clock].map(|c| c.peek(p.ccounts())),
                 )
@@ -2127,6 +2131,471 @@ fn rotw_may_come_to_a_dead_window() {
             assert!(k > 0, "nothing ran, windows {live:#06b} live");
         }
     }
+}
+
+/// PS bits that mean nothing, which flexe keeps as written: there all along,
+/// or from a WSR in a trace recorded when it did not set them. Traces store
+/// single bytes of PS, which such bits are in.
+#[test]
+fn reserved_ps_bits_stay() {
+    // F = BASE: ENTRY a1, 32; RETW.N.
+    // C: WSR.PS a5; D: CALL8 F; ADDI.N a4, a4, 1; EXTUI a6, a4, 0, 5;
+    // BNEZ a6, D; J C. D's turns are too many for a trace with the WSR.
+    let c = BASE + 16;
+    let call = 5 | 2 << 4 | ((BASE.wrapping_sub(c + 4) >> 2) & 0x3FFFF) << 6;
+    let extui = 4 << 20 | 4 << 16 | 6 << 12 | 4 << 4;
+    let bnez = 6 | 1 << 4 | 1 << 6 | 6 << 8 | ((c + 3).wrapping_sub(c + 11 + 4) & 0xFFF) << 12;
+    let jump = 6 | (c.wrapping_sub(c + 14 + 4) & 0x3FFFF) << 6;
+    let mut code = vec![0x36, 0x41, 0x00, 0x1D, 0xF0];
+    code.resize(16, 0);
+    code.extend_from_slice(&[0x50, 0xE6, 0x13]);
+    code.extend_from_slice(&u32::to_le_bytes(call)[..3]);
+    code.extend_from_slice(&[0x1B, 0x44]);
+    for insn in [extui, bnez, jump] {
+        code.extend_from_slice(&u32::to_le_bytes(insn)[..3]);
+    }
+
+    for bits in [0, 1 << 12, 1 << 15, 1 << 19, 1 << 23, 1 << 24, 0xFFF8_F000] {
+        // From D with the bits set already, or from the J, whose trace has
+        // the WSR and is linked to D's.
+        for from in [c + 3, c + 14] {
+            let mut jit = Jit::new(&JitConfig::in_line()).unwrap();
+            jit.threshold = 1;
+            let mut machines = [(); 3].map(|_| quiet(23, &code));
+            for (i, m) in machines.iter_mut().enumerate() {
+                for (offset, vector) in interp::CANONICAL_VECTORS {
+                    m.bus.mem.load(VECBASE + offset, vector).unwrap();
+                }
+                m.cpu.pc = from;
+                m.cpu.ar[5] = ps::WOE | if i == 0 { 0 } else { bits };
+                if from == c + 3 {
+                    m.cpu.ps = m.cpu.ar[5];
+                }
+            }
+            let warm = &mut machines[0];
+            jit.sync_all(&mut warm.bus);
+            for _ in 0..40 {
+                if jit.run(&mut warm.cpu, &mut warm.bus, &mut NoHooks, 100) == 0 {
+                    interp::step_dispatch(&mut warm.cpu, &mut warm.bus, &mut NoHooks);
+                }
+            }
+
+            jit.mark_code_in(&mut machines[2].bus);
+            let [_, interp_m, jit_m] = &mut machines;
+            for room in 20..80 {
+                run_both(&mut jit, interp_m, jit_m, 1, room);
+            }
+            assert!(jit.stats.instructions > 0, "nothing translated");
+            assert_eq!(machines[2].cpu.ps & 0xFFF8_F000, bits);
+        }
+    }
+}
+
+/// A function's end, recorded returning from one size of call, returning
+/// from each, to the same place and to another, with every set of windows
+/// before it live.
+#[test]
+fn returns_from_other_call_sizes() {
+    // ADDI.N a2, a2, 1; RETW.N. At RETURNS: ADDI.N a4, a4, 1; J to it.
+    const RETURNS: [u32; 2] = [BASE + 0x40, BASE + 0x80];
+    let mut code = vec![0u8; 0x88];
+    code[..4].copy_from_slice(&[0x1B, 0x22, 0x1D, 0xF0]);
+    for to in RETURNS {
+        let at = (to - BASE) as usize;
+        let jump = 6 | (to.wrapping_sub(to + 2 + 4) & 0x3FFFF) << 6;
+        code[at..at + 2].copy_from_slice(&[0x1B, 0x44]);
+        code[at + 2..at + 5].copy_from_slice(&u32::to_le_bytes(jump)[..3]);
+    }
+
+    for size in 1..=3 {
+        for live in 0..8 {
+            for to in RETURNS {
+                let mut jit = Jit::new(&JitConfig::in_line()).unwrap();
+                jit.threshold = 1;
+                let mut machines = [(); 3].map(|_| quiet(24, &code));
+                for (i, m) in machines.iter_mut().enumerate() {
+                    let (size, live, to) = match i {
+                        0 => (2, 1 << 1, RETURNS[0]),
+                        _ => (size, live, to),
+                    };
+                    let c = &mut m.cpu;
+                    c.windowbase = 3;
+                    c.windowstart = 1 << 3 | live;
+                    c.ar[12] = size << 30 | to & 0x3FFF_FFFF;
+                    c.window_hazard_refresh();
+                }
+                let k = run_warm(&mut jit, &mut machines, 0);
+                if live == 1 << (3 - size) {
+                    let c = &machines[2].cpu;
+                    assert!(k > 1 && c.windowbase == 3 - size, "size {size}: {k} ran");
+                }
+            }
+        }
+    }
+}
+
+/// A device store that sets an alarm, in a trace recorded when that was far
+/// off: the interrupt comes when it is due, in the trace or after it.
+#[test]
+fn stores_that_bring_events_near_stop_in_time() {
+    // S32I a12, a11, 0; ADDI a3, a3, 1 (40 times); J BASE.
+    let mut code = vec![0xC2, 0x6B, 0x00];
+    code.extend([0x32, 0xC3, 0x01].repeat(40));
+    let j = 6 | (BASE.wrapping_sub(BASE + 123 + 4) & 0x3FFFF) << 6;
+    code.extend_from_slice(&j.to_le_bytes()[..3]);
+
+    const DPORT: u32 = 0x3FF0_0000;
+    const LACT: u32 = 0x3FF5_F070;
+    let mut inside = 0;
+    for ticks in 1..12 {
+        let mut jit = Jit::new(&JitConfig::in_line()).unwrap();
+        jit.threshold = 1;
+        let mut machines = [(); 3].map(|_| quiet(25, &code));
+        for (i, m) in machines.iter_mut().enumerate() {
+            let c = &mut m.cpu;
+            (c.core_id, c.prid) = (0, 0xCDCD);
+            c.intenable = 1 << 2;
+            c.ar[11] = LACT + 0x14;
+            c.ar[12] = if i == 0 { 1 << 30 } else { ticks };
+
+            // LACT's level interrupt to line 2; the handler is J to itself.
+            let (p, mem) = (&mut m.bus.periph, &mut m.bus.mem);
+            p.attach([c.ccount; 2]);
+            assert!(p.write(mem, DPORT + 0xC0, u32::MAX, 4));
+            p.write(mem, DPORT + 0x104 + 17 * 4, 2, 4);
+            p.write(mem, LACT + 0x28, 1 << 3, 4);
+            p.write(mem, LACT + 0x14, 1 << 30, 4);
+            p.write(mem, LACT, 3 << 30 | 2 << 13 | 1 << 11 | 1 << 10, 4);
+            let handler = VECBASE + crate::cpu::vecofs::KERNEL_EXC;
+            mem.load(handler, &[0x06, 0xFF, 0xFF]).unwrap();
+        }
+
+        run_warm(&mut jit, &mut machines, 4);
+        assert!(jit.stats.instructions > 0, "nothing translated");
+        let epc = machines[2].cpu.epc[0];
+        assert!((BASE..BASE + 126).contains(&epc), "no interrupt");
+        inside += (epc > BASE + 3 && epc < BASE + 120) as u32;
+    }
+    assert!(inside > 4, "only {inside} came inside the trace");
+}
+
+/// The external RAM is taken to be where it starts out, until the guest has
+/// the ROM remap it: before or after traces that use it are made.
+#[test]
+fn remapped_external_ram_is_where_it_is_mapped() {
+    use crate::target::Backing;
+
+    // L32I a4, a2, 0; ADDI a4, a4, 1; S32I a4, a2, 0; L32I a5, a2, 4; J BASE.
+    let mut code = vec![
+        0x42, 0x22, 0x00, 0x42, 0xC4, 0x01, 0x42, 0x62, 0x00, 0x52, 0x22, 0x01,
+    ];
+    let j = 6 | (BASE.wrapping_sub(BASE + 12 + 4) & 0x3FFFF) << 6;
+    code.extend_from_slice(&j.to_le_bytes()[..3]);
+
+    const PAGE: u32 = crate::target::DATA_PSRAM.start + 0x3000;
+    for moved_first in [false, true] {
+        let mut jit = Jit::new(&JitConfig::in_line()).unwrap();
+        jit.threshold = 1;
+        let mut machines = [quiet(28, &code), quiet(28, &code)];
+        for m in &mut machines {
+            m.cpu.ar[2] = PAGE + 0x800;
+            for page in 0..16 {
+                let at = crate::target::DATA_PSRAM.start + page * 0x1000 + 0x800;
+                assert!(m.bus.mem.ram_write32(at, page * 1000));
+                m.bus.mem.ram_write32(at + 4, page);
+            }
+        }
+
+        let [interp_m, jit_m] = &mut machines;
+        jit.sync_all(&mut jit_m.bus);
+        for to in [3, 7, 11] {
+            if to != 3 || moved_first {
+                for m in [&mut *interp_m, &mut *jit_m] {
+                    let (to, size) = ((to + 1) * 0x1000, 0x1000);
+                    let mem = &mut m.bus.mem;
+                    mem.map_backing_range(PAGE, Backing::Psram, to, size)
+                        .unwrap();
+                }
+            }
+            let before = jit.stats.instructions;
+            run_both(&mut jit, interp_m, jit_m, 12, 50);
+            assert!(jit.stats.instructions > before + 100, "traces did not run");
+        }
+    }
+}
+
+/// Branches on registers with values that the trace knows, at its end: each
+/// kind goes the way the interpreter's does.
+#[test]
+fn branches_on_constants() {
+    // MOVI a3, x; MOVI a4, y; ADDI a5, a5, 1; the branch, to BASE; J BASE.
+    const BACK: u32 = -13i32 as u32;
+    let mut branches = Vec::new();
+    for r in 0..16 {
+        branches.push(7 | 4 << 4 | 3 << 8 | r << 12 | (BACK & 0xFF) << 16);
+    }
+    for m in 0..4 {
+        // BEQZ and its like; BEQI and its like, with 7; BLTUI and BGEUI.
+        branches.push(6 | 1 << 4 | m << 6 | 3 << 8 | (BACK & 0xFFF) << 12);
+        branches.push(6 | 2 << 4 | m << 6 | 3 << 8 | 7 << 12 | (BACK & 0xFF) << 16);
+        if m >= 2 {
+            branches.push(6 | 3 << 4 | m << 6 | 3 << 8 | 7 << 12 | (BACK & 0xFF) << 16);
+        }
+    }
+
+    let values = [
+        (0, 0),
+        (7, 7),
+        (-1, 7),
+        (7, -1),
+        (0x0F, 0xFF),
+        (0xFF, 0x0F),
+        (0xF0, 0x0F),
+        (0x10, 4),
+    ];
+    let mut taken = 0;
+    for branch in branches {
+        for (x, y) in values {
+            let movi = |t: u32, v: i32| {
+                let v = v as u32;
+                2 | t << 4 | (v >> 8 & 15) << 8 | 0xA << 12 | (v & 0xFF) << 16
+            };
+            let j = 6 | (BASE.wrapping_sub(BASE + 12 + 4) & 0x3FFFF) << 6;
+            let code: Vec<u8> = [movi(3, x), movi(4, y), 0x01_C552, branch, j]
+                .iter()
+                .flat_map(|w| w.to_le_bytes()[..3].to_vec())
+                .collect();
+
+            let mut jit = Jit::new(&JitConfig::in_line()).unwrap();
+            jit.threshold = 1;
+            let mut machines = [quiet(27, &code), quiet(27, &code)];
+            let [interp_m, jit_m] = &mut machines;
+            jit.sync_all(&mut jit_m.bus);
+            run_both(&mut jit, interp_m, jit_m, 6, 9);
+            assert!(
+                jit.stats.instructions > 0,
+                "{branch:#x}: nothing translated"
+            );
+            taken += (jit.traces[0].len == 4) as u32;
+        }
+    }
+    assert!(taken > 60, "{taken} branches ended their trace");
+}
+
+/// A chain that stopped inside a trace goes on there, unless something has
+/// changed that the trace cannot heed: a loop now ends in it, an interrupt
+/// check is due, or a jump came to where it stopped, and to a hook there.
+#[test]
+fn stopped_chains_go_on_only_as_they_were() {
+    const COUNT: u32 = 40;
+    const INT: u32 = 1 << 7;
+    const RFI: u32 = 0x3310;
+
+    /// Counts in a9 at any of these PCs that control comes to by a jump.
+    struct Counter([u32; 6]);
+    impl PcHook for Counter {
+        fn may_hook(&self, pc: u32) -> bool {
+            self.0.contains(&pc)
+        }
+
+        fn call(&mut self, cpu: &mut Cpu, _bus: &mut Bus, _pc: u32) -> i32 {
+            cpu.set_a(9, cpu.a(9).wrapping_add(1));
+            cpu.pc = cpu.pc.wrapping_add(3);
+            cpu.pc_written = true;
+            1
+        }
+    }
+
+    let wsr = |n: u32, t: u32| 0x13 << 16 | n << 8 | t << 4;
+    let mut rng = Rng(29);
+    let (mut stops, mut loops, mut dues, mut jumps) = (0, 0, 0, 0);
+    for case in 0..12 {
+        // ADDI a2, a2, 1, mostly; RSIL a7; WSR.PS a6; WSR.INTENABLE a5;
+        // WSR.INTSET a5; WSR.INTCLEAR a5; RFI 3, after which only a check
+        // already due is made; at the end J BASE.
+        let mut code = Vec::new();
+        for _ in 0..COUNT {
+            let insn = match rng.below(16) {
+                0 | 1 => 6 << 12 | rng.below(2) << 8 | 7 << 4,
+                2 => wsr(230, 6),
+                3 => wsr(228, 5),
+                4 => wsr(226, 5),
+                5 => wsr(227, 5),
+                6 => RFI,
+                _ => 0x01_C222,
+            };
+            code.extend_from_slice(&insn.to_le_bytes()[..3]);
+        }
+        let j = 6 | (BASE.wrapping_sub(BASE + COUNT * 3 + 4) & 0x3FFFF) << 6;
+        code.extend_from_slice(&j.to_le_bytes()[..3]);
+
+        let mut jit = Jit::new(&JitConfig::in_line()).unwrap();
+        jit.threshold = 1;
+        let mut machines = [quiet(29, &code), quiet(29, &code)];
+        for m in &mut machines {
+            // WSR.INTCLEAR a5; RFE.
+            let handler = VECBASE + crate::cpu::vecofs::KERNEL_EXC;
+            let bytes = [0x50, 0xE3, 0x13, 0x00, 0x30, 0x00];
+            m.bus.mem.load(handler, &bytes).unwrap();
+            (m.cpu.ar[5], m.cpu.ar[6]) = (INT, ps::WOE);
+            m.cpu.intenable = INT;
+            m.cpu.eps[2] = ps::WOE;
+        }
+        let [interp_m, jit_m] = &mut machines;
+        jit.sync_all(&mut jit_m.bus);
+        let mut hooks = Counter([(); 6].map(|_| BASE + 3 + 3 * rng.below(COUNT - 2)));
+
+        for round in 0..5_000 {
+            let what = rng.below(12);
+            let (at, times, on) = (rng.below(COUNT), 1 + rng.below(3), rng.below(2) == 0);
+            let back = BASE + 3 * rng.below(COUNT);
+            for m in [&mut *interp_m, &mut *jit_m] {
+                let c = &mut m.cpu;
+                c.epc[2] = back;
+                match what {
+                    0 => (c.lbeg, c.lend, c.lcount) = (BASE, BASE + at * 3, times),
+                    4..=6 => c.lcount = 0,
+                    1 => c.irq_check = true,
+                    2 => (c.interrupt, c.irq_check) = (c.interrupt | INT, true),
+                    3 | 7 | 8 => (c.prev_pc, c.pc_written) = (BASE + at * 3, on),
+                    _ => {}
+                }
+            }
+
+            // What would go on, had nothing changed.
+            let c = &jit_m.cpu;
+            let site = jit.stopped[c.core_id as usize];
+            // SAFETY: sites live until a flush, and there is none.
+            if let Some(site) = unsafe { site.as_ref() }
+                && site.pc == c.pc
+            {
+                let insn = jit_m.bus.mem.ram_read32(c.pc).unwrap() & 0xFF_FFFF;
+                stops += 1;
+                loops += (c.lcount > 0) as u32;
+                dues += (insn == RFI && c.irq_check && c.interrupt & c.intenable != 0) as u32;
+                jumps += (hooks.may_hook(c.pc) && c.pc_written && !site.written) as u32;
+            }
+
+            let room = 1 + rng.below(12);
+            let k = jit.run(&mut jit_m.cpu, &mut jit_m.bus, &mut hooks, room);
+            assert!(k <= room, "case {case}, round {round}: {k} of {room}");
+            if k == 0 {
+                interp::step_dispatch(&mut jit_m.cpu, &mut jit_m.bus, &mut hooks);
+            }
+            for _ in 0..k.max(1) {
+                interp::step_dispatch(&mut interp_m.cpu, &mut interp_m.bus, &mut hooks);
+            }
+            assert_eq!(
+                full_state(interp_m),
+                full_state(jit_m),
+                "case {case}, round {round}"
+            );
+        }
+    }
+    let seen = format!("{stops} stops, {loops} in loops, {dues} with checks due, {jumps} jumps");
+    eprintln!("{seen}");
+    assert!(
+        stops > 5_000 && loops > 500 && dues > 20 && jumps > 20,
+        "{seen}"
+    );
+}
+
+/// A WSR.CCOMPARE0 inside a trace, recorded when it set a time far off: the
+/// timer's interrupt comes when it is due.
+#[test]
+fn timers_set_near_stop_in_time() {
+    // RSR.CCOUNT a4; ADD a4, a4, a12; WSR.CCOMPARE0 a4;
+    // ADDI a3, a3, 1 (30 times); J BASE.
+    let mut code = vec![0x40, 0xEA, 0x03, 0xC0, 0x44, 0x80, 0x40, 0xF0, 0x13];
+    code.extend([0x32, 0xC3, 0x01].repeat(30));
+    let j = 6 | (BASE.wrapping_sub(BASE + 99 + 4) & 0x3FFFF) << 6;
+    code.extend_from_slice(&j.to_le_bytes()[..3]);
+
+    let mut inside = 0;
+    for ticks in 3..33 {
+        let mut jit = Jit::new(&JitConfig::in_line()).unwrap();
+        jit.threshold = 1;
+        let mut machines = [(); 3].map(|_| quiet(30, &code));
+        for (i, m) in machines.iter_mut().enumerate() {
+            // The handler is J to itself.
+            let handler = VECBASE + crate::cpu::vecofs::KERNEL_EXC;
+            m.bus.mem.load(handler, &[0x06, 0xFF, 0xFF]).unwrap();
+            m.cpu.intenable = 1 << 6;
+            m.cpu.ar[12] = if i == 0 { 1 << 20 } else { ticks };
+        }
+
+        run_warm(&mut jit, &mut machines, 4);
+        assert!(jit.stats.instructions > 0, "nothing translated");
+        let c = &machines[2].cpu;
+        assert!((BASE..BASE + 102).contains(&c.epc[0]), "no interrupt");
+        inside += (c.epc[0] > BASE + 9) as u32;
+    }
+    assert!(
+        inside > 25,
+        "only {inside} came after the WSR's trace began"
+    );
+}
+
+/// Hooks run in the chain. One that rewrites the code it returns to, now and
+/// then: that must run as it is then.
+#[test]
+fn hooks_that_rewrite_code_end_the_chain() {
+    const HOOK: u32 = BASE + 0x100;
+
+    /// At HOOK: some calls change the ADDI it returns to.
+    struct Rewriter(u32);
+    impl PcHook for Rewriter {
+        fn may_hook(&self, pc: u32) -> bool {
+            pc == HOOK
+        }
+
+        fn call(&mut self, cpu: &mut Cpu, bus: &mut Bus, _pc: u32) -> i32 {
+            self.0 += 1;
+            if self.0.is_multiple_of(29) {
+                bus.mem.ram_write8(BASE + 5, self.0 as u8 & 63);
+            }
+            cpu.pc = cpu.a(0);
+            cpu.pc_written = true;
+            1
+        }
+    }
+
+    // CALL0 HOOK; ADDI a4, a4, 1; J BASE.
+    let call = 5 | (HOOK - (BASE + 4)) >> 2 << 6;
+    let j = 6 | (BASE.wrapping_sub(BASE + 6 + 4) & 0x3FFFF) << 6;
+    let mut code = call.to_le_bytes()[..3].to_vec();
+    code.extend_from_slice(&[0x42, 0xC4, 0x01]);
+    code.extend_from_slice(&j.to_le_bytes()[..3]);
+
+    let mut jit = Jit::new(&JitConfig::in_line()).unwrap();
+    jit.threshold = 1;
+    let mut machines = [quiet(26, &code), quiet(26, &code)];
+    let [interp_m, jit_m] = &mut machines;
+    let mut hooks = [Rewriter(0), Rewriter(0)];
+    jit.sync_all(&mut jit_m.bus);
+    let mut rng = Rng(26);
+    let mut longest = 0;
+    for round in 0..2_000 {
+        // An event pass may be due anywhere, or the batch end.
+        if rng.below(4) == 0 {
+            let at = jit_m.cpu.ccount.wrapping_add(1 + rng.below(40));
+            interp_m.cpu.next_timer_event = at;
+            jit_m.cpu.next_timer_event = at;
+        }
+        let room = 1 + rng.below(40);
+        let k = jit.run(&mut jit_m.cpu, &mut jit_m.bus, &mut hooks[1], room);
+        assert!(k <= room, "round {round}: {k} of {room}");
+        if k == 0 {
+            interp::step_dispatch(&mut jit_m.cpu, &mut jit_m.bus, &mut hooks[1]);
+        }
+        for _ in 0..k.max(1) {
+            interp::step_dispatch(&mut interp_m.cpu, &mut interp_m.bus, &mut hooks[0]);
+        }
+        assert_eq!(full_state(interp_m), full_state(jit_m), "round {round}");
+        longest = longest.max(k);
+    }
+    assert!(jit.stats.invalidations > 5, "the code was not in use");
+    assert!(longest > 30, "no chain went on after a hook: {longest}");
 }
 
 /// A main loop that polls: functions that call each other, each leaving
@@ -2409,7 +2878,7 @@ fn orbits_match_the_interpreter() {
                     }
                     13 => {
                         let window = (at & 15) as usize;
-                        cpu.window_callsize[window] = 1 + (value % 3) as u8;
+                        cpu.ar.set_callsize(window as u32, 1 + (value % 3) as u8);
                     }
                     14..=17 if cpu.ps & ps::EXCM == 0 => {
                         cpu.ccompare[0] = cpu.ccount.wrapping_add(1 + value % 20_000);

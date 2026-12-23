@@ -5,9 +5,10 @@
 //! so anything rare or awkward stays exact. The trace carries on after a
 //! helper when the machine is still in a state it can run in.
 
+use super::emit::PS_CHECKED;
 use crate::bus::Bus;
 use crate::cpu::{Cpu, ps};
-use crate::interp;
+use crate::interp::{self, NativeStub};
 use crate::mem::Reach;
 use crate::target;
 
@@ -167,7 +168,7 @@ pub enum Op {
     /// ENTRY as, frame size in bytes.
     Entry(u8, u32),
     /// A hook run as one dispatch, then a return to the caller.
-    Native(crate::interp::NativeStub),
+    Native(NativeStub),
 }
 
 /// Where RSR reads a special register from.
@@ -354,6 +355,17 @@ pub struct Trace {
     /// A jump to the trace's head from within may stay in it: no hook would
     /// run there.
     pub loops: bool,
+    /// Windows were checked where it begins.
+    pub checked: bool,
+}
+
+impl Trace {
+    /// Whether it can have a stepping version ([`super::emit::Compiler::
+    /// compile_steps`]). After ROTW the current window may not be live, which
+    /// only the trace itself knows.
+    pub fn steps(&self) -> bool {
+        !self.insns.iter().any(|i| matches!(i.op, Op::Rotw(_)))
+    }
 }
 
 impl Insn {
@@ -372,6 +384,85 @@ impl Insn {
     /// Nor where the trace sees to it.
     pub fn loop_end(&self) -> Option<u32> {
         (self.into.is_none() && self.lbeg.is_none()).then_some(self.fall())
+    }
+
+    /// Whether it runs as a helper the trace goes on after.
+    pub fn calls_out(&self) -> bool {
+        match self.op {
+            Op::Helper(_) | Op::LoadLit(..) => true,
+            Op::Load(..) | Op::Store(..) | Op::S32c1i(..) => self.reach == Reach::Device,
+            _ => false,
+        }
+    }
+
+    /// The register it writes, if one, in the window it leaves (an ENTRY) or
+    /// began in.
+    pub fn writes(&self) -> Option<u8> {
+        match self.op {
+            Op::Bin(_, d, ..)
+            | Op::Un(_, d, _)
+            | Op::Div(_, d, ..)
+            | Op::AddImm(d, ..)
+            | Op::Const(d, _)
+            | Op::Slli(d, ..)
+            | Op::Srli(d, ..)
+            | Op::Srai(d, ..)
+            | Op::Extui(d, ..)
+            | Op::MovIf(d, ..)
+            | Op::MovIfBool(d, ..)
+            | Op::Load(d, ..)
+            | Op::LoadLit(d, _)
+            | Op::Rsr(d, _)
+            | Op::Rsil(d, _)
+            | Op::S32c1i(d, ..) => Some(d),
+            Op::Call(n, _) | Op::CallReg(n, _) => Some(n * 4),
+            Op::Entry(s, _) => Some(s & 3),
+            Op::Native(NativeStub::SetIntlevel) => Some(self.size * 4 + 2),
+            _ => None,
+        }
+    }
+
+    /// The highest register it reads or writes itself, in the window it
+    /// begins in. May be out of [`Insn::need`]: flexe does not check every
+    /// instruction's.
+    pub fn highest(&self) -> u8 {
+        match self.op {
+            Op::Bin(_, d, x, y) | Op::Div(_, d, x, y) | Op::MovIf(d, x, y, _) => d.max(x).max(y),
+            Op::Un(_, d, x)
+            | Op::AddImm(d, x, _)
+            | Op::Slli(d, x, _)
+            | Op::Srli(d, x, _)
+            | Op::Srai(d, x, _)
+            | Op::Extui(d, x, ..)
+            | Op::MovIfBool(d, x, ..)
+            | Op::Load(d, x, ..)
+            | Op::Store(d, x, ..)
+            | Op::S32c1i(d, x, _) => d.max(x),
+            Op::Const(d, _)
+            | Op::LoadLit(d, _)
+            | Op::SetSar(_, d)
+            | Op::Rsr(d, _)
+            | Op::Rsil(d, _)
+            | Op::Wsr(d, _)
+            | Op::JumpReg(d)
+            | Op::Loop(d, ..)
+            | Op::Entry(d, _) => d,
+            Op::Branch(c, _) => match c {
+                Cond::Regs(_, x, y) => x.max(y),
+                Cond::Zero(x, _) | Cond::Imm(x, ..) | Cond::ImmU(x, ..) | Cond::Bit(x, ..) => x,
+                Cond::Bool(..) => 0,
+            },
+            Op::Call(n, _) => n * 4,
+            Op::CallReg(n, x) => x.max(n * 4),
+            Op::Native(NativeStub::SetIntlevel) => self.size * 4 + 2,
+            Op::Nop
+            | Op::SetSarImm(_)
+            | Op::Rotw(_)
+            | Op::Jump(_)
+            | Op::Retw
+            | Op::Rfe
+            | Op::Helper(_) => 0,
+        }
     }
 
     /// The LBEG a loop active in `cpu` goes back to after it, if the trace
@@ -419,9 +510,7 @@ pub fn insn_at(cpu: &Cpu, bus: &Bus) -> Option<Insn> {
         size: match op {
             Op::Entry(..) => ps::callinc(cpu.ps) as u8,
             Op::Retw => (cpu.a(0) >> 30) as u8,
-            Op::Wsr(s, SrTarget::Ps) => {
-                ((cpu.ps ^ cpu.a(s as u32)) & (ps::WOE | ps::EXCM) != 0) as u8
-            }
+            Op::Wsr(s, SrTarget::Ps) => ((cpu.ps ^ cpu.a(s as u32)) & PS_CHECKED != 0) as u8,
             _ => 0,
         },
         lbeg: None,

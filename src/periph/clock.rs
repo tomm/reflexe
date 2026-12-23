@@ -24,7 +24,12 @@ impl PeriphClock {
     }
 
     /// flexe `periph_clock_now`: advance to the cores' CCOUNTs.
+    #[inline]
     pub fn now(&mut self, ccount: [u32; 2]) -> u64 {
+        // An event pass asks several times at one moment.
+        if ccount == self.last_ccount && self.valid == [true; 2] {
+            return self.cycles;
+        }
         for (core, &now) in ccount.iter().enumerate() {
             if !self.valid[core] {
                 self.last_ccount[core] = now;
@@ -67,7 +72,15 @@ impl PeriphClock {
             return 0;
         }
         let own = self.core_cycles[core].saturating_add(elapsed as u64);
-        self.peek(ccount).saturating_sub(own)
+
+        // `peek`, but for this core, which does not lag itself.
+        let mut now = self.cycles;
+        let other = core ^ 1;
+        let elapsed = ccount[other].wrapping_sub(self.last_ccount[other]);
+        if self.valid[other] && elapsed < i32::MAX as u32 {
+            now = now.max(self.core_cycles[other].saturating_add(elapsed as u64));
+        }
+        now.saturating_sub(own)
     }
 
     /// [`peek`](Self::peek) with `core` `ahead` cycles further on (flexe

@@ -20,7 +20,8 @@ use std::mem::offset_of;
 
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{
-    AbiParam, Block, InstBuilder, MemFlagsData, SigRef, Signature, Type, Value, types,
+    AbiParam, Block, InstBuilder, JumpTableData, MemFlagsData, SigRef, Signature, Type, Value,
+    types,
 };
 use cranelift_codegen::isa::CallConv;
 use cranelift_codegen::isa::TargetFrontendConfig;
@@ -38,13 +39,16 @@ use super::memory::PackedMemory;
 use super::window;
 use crate::bus::Bus;
 use crate::cpu::{Cpu, ps};
-use crate::interp::NativeStub;
-use crate::mem::{CODE_LINE_SHIFT, RawViews, Reach};
+use crate::interp::{NativeStub, NoHooks, PcHook};
+use crate::mem::{CODE_LINE_SHIFT, RawViews, Reach, Region};
+use crate::regfile::{CALLSIZE, ROW};
 use crate::target::DATA_SRAM;
 
-/// What generated code needs beyond the CPU: guest memory and the bus, and
-/// the chain's bookkeeping.
+/// What generated code needs beyond the CPU's state: guest memory and the
+/// bus, and the chain's bookkeeping. It is part of the [`Cpu`] so that one
+/// pointer reaches both, but only means something during a chain.
 #[repr(C)]
+#[derive(Clone)]
 pub struct Ctx {
     /// The CCOUNT a trace may run to, for the traces a chain goes on to: the
     /// end of the batch or the next timer event. Already past while a
@@ -56,12 +60,15 @@ pub struct Ctx {
     /// The distance to the next live window ([`window_distance`]), as a
     /// helper left it.
     pub dist: i32,
+    /// The current window's registers, as a hook left them.
+    pub regs: *mut u32,
     /// `Memory::raw_views`.
-    pub host: *const i64,
+    pub sram: i64,
+    pub psram: i64,
     pub near_read: *const i64,
     pub near_write: *const i64,
+    pub host: *const i64,
     pub code_lines: *const u8,
-    pub data_sram: i64,
     /// The table of dynamic links ([`DYN_ENTRIES`]).
     pub dyn_links: *const DynEntry,
     /// An exit found its link empty: the JIT may fill it.
@@ -81,11 +88,22 @@ pub struct Ctx {
     pub native_vectors: bool,
     /// Someone watches the dispatches.
     pub observed: bool,
+    /// The instruction that a trace's stepping version begins with.
+    pub at: u32,
     /// Instructions among those run that were not dispatches of their own.
     pub folded: u32,
     /// Window faults that ran in the chain.
     pub faults: u32,
+    /// The hooks, and the function that has them run the one at the CPU's PC
+    /// ([`helpers::hook`]).
+    pub hooks: *mut (),
+    pub run_hook: HookFn,
 }
+
+/// Runs a hook in a chain: `(cpu, ccount)`. Returns 0 if the chain must
+/// leave, with the CPU saying where, else the CCOUNT after it, and
+/// [`helpers::WENT_ON`].
+pub type HookFn = unsafe extern "C" fn(*mut Cpu, u32) -> u64;
 
 /// A chain's return value: the address of the [`Link`] that says where it
 /// stopped (0: the CPU says), and one of these.
@@ -95,9 +113,13 @@ pub const LEAVE_SLOW: u64 = 1;
 /// The last instruction was a helper's, and CCOUNT does not count it yet.
 pub const LEAVE_HELPER: u64 = 2;
 
+/// The link a chain's first trace follows: none, and Rust has seen that no
+/// loop's end cuts it.
+const ENTERED: u64 = 4;
+
 /// Where an exit goes, and how it gets there.
 #[repr(C)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Link {
     /// The target's code, or [`Stubs::unlinked`].
     pub code: usize,
@@ -109,7 +131,15 @@ pub struct Link {
     pub never: bool,
     /// Waiting for the target's code.
     pub queued: bool,
+    /// For a [`Site`]: which of the trace's instructions is next, and the
+    /// trace. 0 for an exit's link.
+    pub at: u32,
+    pub trace: u32,
 }
+
+/// Where a trace is before one of its instructions. Its `code` is the trace's
+/// stepping version ([`Compiler::compile_steps`]), or 0.
+pub type Site = Link;
 
 /// An entry of the dynamic link table.
 #[repr(C)]
@@ -139,15 +169,17 @@ pub const UNCHECKED: i32 = 1 << 20;
 /// [`EnterFn`].
 pub type TraceFn = *const u8;
 
-/// Calls a trace from Rust: `(trace, cpu, ctx, ccount, limit, dist)`, to the
+/// Calls a trace from Rust: `(trace, cpu, ccount, regs, dist)`, to the
 /// chain's return value.
-pub type EnterFn = unsafe extern "C" fn(TraceFn, *mut Cpu, *mut Ctx, u32, u32, i32) -> u64;
+pub type EnterFn = unsafe extern "C" fn(TraceFn, *mut Cpu, u32, *mut u32, i32) -> u64;
 
 /// Code every trace shares.
 #[derive(Clone, Copy)]
 pub struct Stubs {
     /// What an empty link's code is: it leaves, naming the link.
     pub unlinked: usize,
+    /// What a link to a hook leads to: it runs it, then goes on.
+    pub hook: usize,
     /// Goes on to a PC from a register, by the dynamic link table.
     dyn_exit: usize,
     /// Runs a RETW, then goes on as `dyn_exit`.
@@ -155,9 +187,11 @@ pub struct Stubs {
     /// Runs a window overflow and its vector, then goes on as `dyn_exit` to
     /// the instruction that faulted.
     overflow_exit: usize,
+    /// Goes on in the stepping version of a trace that has too little time
+    /// left for itself, if there is one.
+    late_exit: usize,
 }
 
-const OFF_AR: i32 = offset_of!(Cpu, ar) as i32;
 const OFF_PC: i32 = offset_of!(Cpu, pc) as i32;
 const OFF_PREV_PC: i32 = offset_of!(Cpu, prev_pc) as i32;
 const OFF_PC_WRITTEN: i32 = offset_of!(Cpu, pc_written) as i32;
@@ -177,79 +211,155 @@ const OFF_IRQ_CHECK: i32 = offset_of!(Cpu, irq_check) as i32;
 const OFF_SCOMPARE1: i32 = offset_of!(Cpu, scompare1) as i32;
 const OFF_CORE_ID: i32 = offset_of!(Cpu, core_id) as i32;
 const OFF_CORE_HANDOFF: i32 = offset_of!(Cpu, core_handoff) as i32;
-const OFF_WINDOW_CALLSIZE: i32 = offset_of!(Cpu, window_callsize) as i32;
 
 /// ESP-IDF's free spinlock word, and each core's owner word (its PRID), as
 /// S32C1I's handoff check in the interpreter knows them.
 const SPINLOCK_FREE: u32 = 0xB33F_FFFF;
 const SPINLOCK_OWNER: [u32; 2] = [crate::cpu::PRID_PRO, crate::cpu::PRID_APP];
 
-const CTX_LIMIT: i32 = offset_of!(Ctx, limit) as i32;
-const CTX_REAL_LIMIT: i32 = offset_of!(Ctx, real_limit) as i32;
-const CTX_DIST: i32 = offset_of!(Ctx, dist) as i32;
-const CTX_HOST: i32 = offset_of!(Ctx, host) as i32;
-const CTX_NEAR_READ: i32 = offset_of!(Ctx, near_read) as i32;
-const CTX_NEAR_WRITE: i32 = offset_of!(Ctx, near_write) as i32;
-const CTX_CODE_LINES: i32 = offset_of!(Ctx, code_lines) as i32;
-const CTX_DATA_SRAM: i32 = offset_of!(Ctx, data_sram) as i32;
-const CTX_DYN_LINKS: i32 = offset_of!(Ctx, dyn_links) as i32;
-const CTX_MISS: i32 = offset_of!(Ctx, miss) as i32;
-const CTX_DYN_MISS: i32 = offset_of!(Ctx, dyn_miss) as i32;
+const CHAIN: i32 = offset_of!(Cpu, chain) as i32;
+const CTX_LIMIT: i32 = CHAIN + offset_of!(Ctx, limit) as i32;
+const CTX_REAL_LIMIT: i32 = CHAIN + offset_of!(Ctx, real_limit) as i32;
+const CTX_AT: i32 = CHAIN + offset_of!(Ctx, at) as i32;
+const CTX_DIST: i32 = CHAIN + offset_of!(Ctx, dist) as i32;
+const CTX_REGS: i32 = CHAIN + offset_of!(Ctx, regs) as i32;
+const CTX_HOST: i32 = CHAIN + offset_of!(Ctx, host) as i32;
+const CTX_NEAR_READ: i32 = CHAIN + offset_of!(Ctx, near_read) as i32;
+const CTX_NEAR_WRITE: i32 = CHAIN + offset_of!(Ctx, near_write) as i32;
+const CTX_CODE_LINES: i32 = CHAIN + offset_of!(Ctx, code_lines) as i32;
+const CTX_SRAM: i32 = CHAIN + offset_of!(Ctx, sram) as i32;
+const CTX_PSRAM: i32 = CHAIN + offset_of!(Ctx, psram) as i32;
+const CTX_DYN_LINKS: i32 = CHAIN + offset_of!(Ctx, dyn_links) as i32;
+const CTX_MISS: i32 = CHAIN + offset_of!(Ctx, miss) as i32;
+const CTX_DYN_MISS: i32 = CHAIN + offset_of!(Ctx, dyn_miss) as i32;
+
+const CTX_RUN_HOOK: i32 = CHAIN + offset_of!(Ctx, run_hook) as i32;
 
 const LINK_CODE: i32 = offset_of!(Link, code) as i32;
+const LINK_PC: i32 = offset_of!(Link, pc) as i32;
+const LINK_PREV_PC: i32 = offset_of!(Link, prev_pc) as i32;
+const LINK_AT: i32 = offset_of!(Link, at) as i32;
 const DYN_CODE: i32 = offset_of!(DynEntry, code) as i32;
 const DYN_PC: i32 = offset_of!(DynEntry, pc) as i32;
 
-/// The PS bits that decide whether window accesses are checked.
-const PS_CHECKED: u32 = ps::WOE | ps::EXCM;
+/// The PS bits that decide whether window accesses are checked, and whether
+/// traces may then store OWB and CALLINC as bytes ([`window_distance`]).
+pub const PS_CHECKED: u32 = ps::WOE | ps::EXCM | ps::RESERVED;
 
-/// A trace looks at the time left at least every this many instructions.
+/// The bytes of PS with OWB and CALLINC, the hosts being little-endian.
+const OFF_PS_OWB: i32 = OFF_PS + 1;
+const OFF_PS_CALLINC: i32 = OFF_PS + 2;
+
+/// The byte with CALLINC where windows are checked.
+fn callinc_byte(n: u8) -> i64 {
+    (ps::WOE >> 16) as i64 | n as i64
+}
+
+/// A trace without a stepping version looks at the time left at least every
+/// this many instructions. Others see at the head to having time for all.
 pub const CHECKPOINT: usize = 8;
 
+/// The instructions a trace must have time for to begin.
+pub fn first_check(trace: &Trace) -> usize {
+    if trace.steps() {
+        trace.insns.len()
+    } else {
+        trace.insns.len().min(CHECKPOINT)
+    }
+}
+
+// SAFETY: the pointers are only followed during a chain, by the thread that
+// set them for it.
+unsafe impl Send for Ctx {}
+unsafe impl Sync for Ctx {}
+
+impl Default for Ctx {
+    fn default() -> Ctx {
+        Ctx {
+            limit: 0,
+            real_limit: 0,
+            dist: 0,
+            regs: std::ptr::null_mut(),
+            near_read: std::ptr::null(),
+            near_write: std::ptr::null(),
+            sram: 0,
+            psram: 0,
+            host: std::ptr::null(),
+            code_lines: std::ptr::null(),
+            dyn_links: std::ptr::null(),
+            miss: std::ptr::null_mut(),
+            dyn_miss: 0,
+            counted: 0,
+            ran: 0,
+            room: 0,
+            bus: std::ptr::null_mut(),
+            native_vectors: false,
+            observed: false,
+            at: 0,
+            folded: 0,
+            faults: 0,
+            hooks: std::ptr::null_mut(),
+            run_hook: helpers::hook::<NoHooks>,
+        }
+    }
+}
+
 impl Ctx {
-    pub fn new(bus: &mut Bus, dyn_links: &[DynEntry], room: u32) -> Ctx {
+    pub fn new<H: PcHook>(bus: &mut Bus, hooks: &mut H, dyn_links: &[DynEntry], room: u32) -> Ctx {
         let RawViews {
             host,
             near_read,
             near_write,
             code_lines,
-            data_sram,
+            sram,
+            psram,
         } = bus.mem.raw_views();
         Ctx {
-            limit: 0,
-            real_limit: 0,
-            dist: 0,
-            host,
             near_read,
             near_write,
+            sram,
+            psram,
+            host,
             code_lines,
-            data_sram,
             dyn_links: dyn_links.as_ptr(),
-            miss: std::ptr::null_mut(),
-            dyn_miss: 0,
-            counted: 0,
-            ran: 0,
             room,
             observed: bus.dispatch_observer.is_some(),
             bus,
-            native_vectors: false,
-            folded: 0,
-            faults: 0,
+            hooks: (hooks as *mut H).cast(),
+            run_hook: helpers::hook::<H>,
+            ..Ctx::default()
         }
     }
-
-    /// Set the limits, with `cpu.ccount` retired and `counted` up to date.
-    pub fn set_limits(&mut self, cpu: &Cpu) {
-        let to_event = (cpu.next_timer_event as u64).saturating_sub(cpu.ccount as u64);
-        let left = to_event.min((self.room - self.ran) as u64) as u32;
-        self.real_limit = cpu.ccount.wrapping_add(left);
-        self.limit = if cpu.lcount == 0 {
-            self.real_limit
-        } else {
-            cpu.ccount.wrapping_sub(1)
-        };
-    }
 }
+
+/// Set the chain's limits, with `cpu.ccount` retired and `counted` up to
+/// date.
+pub fn set_limits(cpu: &mut Cpu) {
+    let to_event = (cpu.next_timer_event as u64).saturating_sub(cpu.ccount as u64);
+    let chain = &mut cpu.chain;
+    let left = to_event.min((chain.room - chain.ran) as u64) as u32;
+    chain.real_limit = cpu.ccount.wrapping_add(left);
+    chain.limit = if cpu.lcount == 0 {
+        chain.real_limit
+    } else {
+        cpu.ccount.wrapping_sub(1)
+    };
+}
+
+/// The calling convention of traces and the stubs between them.
+///
+/// Cranelift makes tail calls only from `Tail` functions, officially, and
+/// those save and restore whatever they use of the platform's callee-saved
+/// registers: for a chain, at every trace, though nothing needs them kept but
+/// what entered it. `Winch` is `Tail` without callee-saved registers, as
+/// long as every argument and the result are in registers. All that stands in
+/// the way of its tail calls are the verifier and a debug assertion, which
+/// release builds are without. (With `Tail`, all works the same, slower.)
+const CHAIN_CONV: CallConv = if cfg!(all(target_arch = "x86_64", not(debug_assertions))) {
+    CallConv::Winch
+} else {
+    CallConv::Tail
+};
 
 /// The machine flags every compiler here uses.
 fn isa_flags(config: &JitConfig) -> Result<settings::Flags, String> {
@@ -290,38 +400,70 @@ fn new_module(config: &JitConfig) -> Result<JITModule, String> {
     Ok(JITModule::new(builder))
 }
 
-/// A trace's signature: `(cpu, ctx, ccount, limit, dist, link)`, tail
-/// callable: CCOUNT with every instruction so far retired, the CCOUNT it
-/// may run to, the distance to the next live window, and the link followed
-/// (0: the CPU holds PC, PREV_PC and PC_WRITTEN).
+/// A trace's signature, tail callable: `(cpu, link, regs, left, ccount,
+/// dist)`: the link followed (0: the CPU holds PC, PREV_PC and PC_WRITTEN),
+/// the current window's registers ([`window::settle`]), the time left up to
+/// [`Ctx::limit`], CCOUNT with every instruction so far retired, and the
+/// distance to the next live window. The CPU's WINDOWBASE is only up to date
+/// in Rust.
+///
+/// The order is for x86-64, where only the first four are in registers that
+/// need no prefix: `ccount` and `dist` live as long as the trace and are
+/// little used.
 fn trace_signature(ptr: Type) -> Signature {
-    let mut sig = Signature::new(CallConv::Tail);
-    let i32t = types::I32;
-    sig.params
-        .extend([ptr, ptr, i32t, i32t, i32t, ptr].map(AbiParam::new));
-    sig.returns.push(AbiParam::new(types::I64));
-    sig
+    chain_signature(ptr, ptr, types::I32)
 }
 
-/// The dynamic exit's: `(cpu, ctx, ccount, dist, prev_pc, pc)`.
+/// The dynamic exit's: a trace's, with `prev_pc` for `link` and `pc` for
+/// `left`.
 fn dyn_exit_signature(ptr: Type) -> Signature {
-    let mut sig = Signature::new(CallConv::Tail);
+    chain_signature(ptr, types::I32, types::I32)
+}
+
+/// The RETW and overflow exits': a trace's, with `pc` for `left`, before the
+/// instruction there, reached by `link`.
+fn retw_exit_signature(ptr: Type) -> Signature {
+    chain_signature(ptr, ptr, types::I32)
+}
+
+/// The late exit's: a trace's, with `site` for `left`, where `link` says how
+/// the trace got there.
+fn late_exit_signature(ptr: Type) -> Signature {
+    chain_signature(ptr, ptr, ptr)
+}
+
+fn chain_signature(ptr: Type, second: Type, fourth: Type) -> Signature {
+    let mut sig = Signature::new(CHAIN_CONV);
     let i32t = types::I32;
     sig.params
-        .extend([ptr, ptr, i32t, i32t, i32t, i32t].map(AbiParam::new));
+        .extend([ptr, second, ptr, fourth, i32t, i32t].map(AbiParam::new));
     sig.returns.push(AbiParam::new(types::I64));
     sig
 }
 
-/// The RETW and overflow exits': `(cpu, ctx, ccount, dist, link, pc)`, before
-/// the instruction at `pc`, reached by `link`.
-fn retw_exit_signature(ptr: Type) -> Signature {
-    let mut sig = Signature::new(CallConv::Tail);
-    let i32t = types::I32;
-    sig.params
-        .extend([ptr, ptr, i32t, i32t, ptr, i32t].map(AbiParam::new));
-    sig.returns.push(AbiParam::new(types::I64));
-    sig
+/// `v + n` where `v` is not needed again, as on the way out. Cranelift adds a
+/// constant in place with four bytes of it on x86-64, but subtracts it with
+/// one if that will do.
+fn bump(b: &mut FunctionBuilder, v: Value, n: i32) -> Value {
+    if n == 0 {
+        return v;
+    }
+    let ty = b.func.dfg.value_type(v);
+    let back = b.ins().iconst(
+        ty,
+        if ty == types::I32 {
+            -n as u32 as i64
+        } else {
+            -n as i64
+        },
+    );
+    b.ins().isub(v, back)
+}
+
+/// The time left from `ccount` to the limit at `limit` in the context.
+fn time_left(b: &mut FunctionBuilder, cpu: Value, limit: i32, ccount: Value) -> Value {
+    let limit = b.ins().load(types::I32, trusted(), cpu, limit);
+    b.ins().isub(limit, ccount)
 }
 
 fn trusted() -> MemFlagsData {
@@ -362,8 +504,8 @@ fn go_dynamic(
     b: &mut FunctionBuilder,
     ptr: Type,
     cpu: Value,
-    cx: Value,
     ccount: Value,
+    regs: Value,
     dist: Value,
     pc: Value,
 ) {
@@ -375,7 +517,7 @@ fn go_dynamic(
     let h = b.ins().uextend(ptr, h);
     let size = std::mem::size_of::<DynEntry>();
     let off = b.ins().ishl_imm_u(h, size.trailing_zeros() as i64);
-    let table = b.ins().load(ptr, t, cx, CTX_DYN_LINKS);
+    let table = b.ins().load(ptr, t, cpu, CTX_DYN_LINKS);
     let first = b.ins().iadd(table, off);
 
     let go = b.create_block();
@@ -395,18 +537,32 @@ fn go_dynamic(
 
     b.switch_to_block(miss);
     b.ins().store(t, ccount, cpu, OFF_CCOUNT);
+    store_window(b, cpu, regs);
     let one = b.ins().iconst(types::I32, 1);
-    b.ins().store(t, one, cx, CTX_DYN_MISS);
+    b.ins().store(t, one, cpu, CTX_DYN_MISS);
     let zero = b.ins().iconst(types::I64, 0);
     b.ins().return_(&[zero]);
 
     b.switch_to_block(go);
     let sig = b.import_signature(trace_signature(ptr));
     let code = b.ins().load(ptr, t, entry, DYN_CODE);
-    let limit = b.ins().load(types::I32, t, cx, CTX_LIMIT);
     let none = b.ins().iconst(ptr, 0);
+    let left = time_left(b, cpu, CTX_LIMIT, ccount);
     b.ins()
-        .return_call_indirect(sig, code, &[cpu, cx, ccount, limit, dist, none]);
+        .return_call_indirect(sig, code, &[cpu, none, regs, left, ccount, dist]);
+}
+
+/// The window whose registers are at `regs`, in the low four bits.
+fn window_at(b: &mut FunctionBuilder, regs: Value) -> Value {
+    let at = b.ins().ireduce(types::I32, regs);
+    b.ins().ushr_imm_u(at, ROW.trailing_zeros() as i64)
+}
+
+/// Bring WINDOWBASE up to date.
+fn store_window(b: &mut FunctionBuilder, cpu: Value, regs: Value) {
+    let w = window_at(b, regs);
+    let w = b.ins().band_imm_u(w, 15);
+    b.ins().store(trusted(), w, cpu, OFF_WINDOWBASE);
 }
 
 /// Store where a transfer went.
@@ -435,12 +591,14 @@ impl Enter {
         let mut sig = Signature::new(conv);
         let i32t = types::I32;
         sig.params
-            .extend([ptr, ptr, ptr, i32t, i32t, i32t].map(AbiParam::new));
+            .extend([ptr, ptr, i32t, ptr, i32t].map(AbiParam::new));
         sig.returns.push(AbiParam::new(types::I64));
         let enter = build_stub(&mut module, "enter", sig, |b, p| {
             let sig = b.import_signature(trace_signature(ptr));
-            let none = b.ins().iconst(ptr, 0);
-            let args = [p[1], p[2], p[3], p[4], p[5], none];
+            let link = b.ins().iconst(ptr, ENTERED as i64);
+            let (cpu, ccount, regs, dist) = (p[1], p[2], p[3], p[4]);
+            let left = time_left(b, cpu, CTX_LIMIT, ccount);
+            let args = [cpu, link, regs, left, ccount, dist];
             let call = b.ins().call_indirect(sig, p[0], &args);
             let r = b.inst_results(call)[0];
             b.ins().return_(&[r]);
@@ -448,17 +606,23 @@ impl Enter {
 
         let sig = trace_signature(ptr);
         let unlinked = build_stub(&mut module, "unlinked", sig, |b, p| {
-            let (cpu, cx, ccount, link) = (p[0], p[1], p[2], p[5]);
+            let (cpu, link, regs, ccount) = (p[0], p[1], p[2], p[4]);
             b.ins().store(trusted(), ccount, cpu, OFF_CCOUNT);
-            b.ins().store(trusted(), link, cx, CTX_MISS);
+            store_window(b, cpu, regs);
+            b.ins().store(trusted(), link, cpu, CTX_MISS);
             b.ins().return_(&[link]);
         })?;
 
         let sig = dyn_exit_signature(ptr);
         let dyn_exit = build_stub(&mut module, "dyn_exit", sig, |b, p| {
-            let (cpu, cx, ccount, dist, prev_pc, pc) = (p[0], p[1], p[2], p[3], p[4], p[5]);
+            let (cpu, prev_pc, regs, pc, ccount, dist) = (p[0], p[1], p[2], p[3], p[4], p[5]);
             store_transfer(b, cpu, prev_pc, pc);
-            go_dynamic(b, ptr, cpu, cx, ccount, dist, pc);
+            go_dynamic(b, ptr, cpu, ccount, regs, dist, pc);
+        })?;
+
+        let sig = trace_signature(ptr);
+        let hook = build_stub(&mut module, "hook", sig, |b, p| {
+            build_hook(b, ptr, conv, p);
         })?;
 
         let sig = retw_exit_signature(ptr);
@@ -466,10 +630,16 @@ impl Enter {
             build_retw_exit(b, ptr, conv, p);
         })?;
         let overflow_exit = build_stub(&mut module, "overflow_exit", sig, |b, p| {
-            let (cpu, cx, pc) = (p[0], p[1], p[5]);
+            let (cpu, regs, pc) = (p[0], p[2], p[3]);
+            store_window(b, cpu, regs);
             let ccount = window_fault(b, ptr, conv, window::overflow, p);
-            let dist = b.ins().load(types::I32, trusted(), cx, CTX_DIST);
-            go_dynamic(b, ptr, cpu, cx, ccount, dist, pc);
+            let dist = b.ins().load(types::I32, trusted(), cpu, CTX_DIST);
+            go_dynamic(b, ptr, cpu, ccount, regs, dist, pc);
+        })?;
+
+        let sig = late_exit_signature(ptr);
+        let late_exit = build_stub(&mut module, "late_exit", sig, |b, p| {
+            build_late_exit(b, ptr, p);
         })?;
 
         // SAFETY: built with EnterFn's signature in the platform convention.
@@ -479,25 +649,99 @@ impl Enter {
             f,
             stubs: Stubs {
                 unlinked,
+                hook,
                 dyn_exit,
                 retw_exit,
                 overflow_exit,
+                late_exit,
             },
         })
     }
 }
 
+/// Go on in a trace's stepping version, or leave if there is none or no time
+/// for one instruction.
+fn build_late_exit(b: &mut FunctionBuilder, ptr: Type, p: &[Value]) {
+    let (cpu, link, regs, site, ccount, dist) = (p[0], p[1], p[2], p[3], p[4], p[5]);
+    let t = trusted();
+    let i32t = types::I32;
+    let code = b.ins().load(ptr, t, site, LINK_CODE);
+    let limit = b.ins().load(i32t, t, cpu, CTX_REAL_LIMIT);
+    let left = b.ins().isub(limit, ccount);
+    let timed = b.ins().icmp_imm_s(IntCC::SignedGreaterThan, left, 0);
+    let zero = b.ins().iconst(ptr, 0);
+    let code = b.ins().select(timed, code, zero);
+    let go = b.create_block();
+    let leave = b.create_block();
+    b.ins().brif(code, go, &[], leave, &[]);
+
+    b.switch_to_block(leave);
+    b.ins().store(t, ccount, cpu, OFF_CCOUNT);
+    store_window(b, cpu, regs);
+    b.ins().return_(&[link]);
+
+    b.switch_to_block(go);
+    let at = b.ins().load(i32t, t, site, LINK_AT);
+    b.ins().store(t, at, cpu, CTX_AT);
+    let sig = b.import_signature(trace_signature(ptr));
+    b.ins()
+        .return_call_indirect(sig, code, &[cpu, link, regs, left, ccount, dist]);
+}
+
+/// Run the hook where a link leads (or, with no link, at the CPU's PC), then
+/// go on to where it returned, or leave.
+fn build_hook(b: &mut FunctionBuilder, ptr: Type, conv: CallConv, p: &[Value]) {
+    let (cpu, link, regs, ccount) = (p[0], p[1], p[2], p[4]);
+    let t = trusted();
+    let (i32t, i64t) = (types::I32, types::I64);
+    store_window(b, cpu, regs);
+    let linked = b.create_block();
+    let run = b.create_block();
+    b.ins().brif(link, linked, &[], run, &[]);
+
+    b.switch_to_block(linked);
+    let pc = b.ins().load(i32t, t, link, LINK_PC);
+    let prev_pc = b.ins().load(i32t, t, link, LINK_PREV_PC);
+    store_transfer(b, cpu, prev_pc, pc);
+    b.ins().jump(run, &[]);
+
+    b.switch_to_block(run);
+    let mut sig = Signature::new(conv);
+    sig.params.extend([ptr, i32t].map(AbiParam::new));
+    sig.returns.push(AbiParam::new(i64t));
+    let sig = b.import_signature(sig);
+    let f = b.ins().load(ptr, t, cpu, CTX_RUN_HOOK);
+    let call = b.ins().call_indirect(sig, f, &[cpu, ccount]);
+    let r = b.inst_results(call)[0];
+    let on = b.create_block();
+    let leave = b.create_block();
+    b.set_cold_block(leave);
+    b.ins().brif(r, on, &[], leave, &[]);
+
+    b.switch_to_block(leave);
+    let none = b.ins().iconst(i64t, 0);
+    b.ins().return_(&[none]);
+
+    b.switch_to_block(on);
+    let ccount = b.ins().ireduce(i32t, r);
+    let regs = b.ins().load(ptr, t, cpu, CTX_REGS);
+    let dist = b.ins().load(i32t, t, cpu, CTX_DIST);
+    let pc = b.ins().load(i32t, t, cpu, OFF_PC);
+    go_dynamic(b, ptr, cpu, ccount, regs, dist, pc);
+}
+
 /// Run a window fault with a function of [`window`], for a stub whose
-/// parameters are `p`. If it will not, leave for the interpreter to run the
+/// parameters are `p`, WINDOWBASE being up to date. If it will not, leave for
+/// the interpreter to run the
 /// instruction. Returns the CCOUNT after the vector.
 fn window_fault(
     b: &mut FunctionBuilder,
     ptr: Type,
     conv: CallConv,
-    f: unsafe extern "C" fn(*mut Ctx, *mut Cpu, u32, u32) -> u64,
+    f: unsafe extern "C" fn(*mut Cpu, u32, u32) -> u64,
     p: &[Value],
 ) -> Value {
-    let (cpu, cx, ccount, dist, link, pc) = (p[0], p[1], p[2], p[3], p[4], p[5]);
+    let (cpu, link, pc, ccount, dist) = (p[0], p[1], p[3], p[4], p[5]);
     let (i32t, i64t) = (types::I32, types::I64);
     let checked = b.create_block();
     let done = b.create_block();
@@ -510,11 +754,11 @@ fn window_fault(
 
     b.switch_to_block(checked);
     let mut sig = Signature::new(conv);
-    sig.params.extend([ptr, ptr, i32t, i32t].map(AbiParam::new));
+    sig.params.extend([ptr, i32t, i32t].map(AbiParam::new));
     sig.returns.push(AbiParam::new(i64t));
     let sig = b.import_signature(sig);
     let f = b.ins().iconst(ptr, f as usize as i64);
-    let call = b.ins().call_indirect(sig, f, &[cx, cpu, ccount, pc]);
+    let call = b.ins().call_indirect(sig, f, &[cpu, ccount, pc]);
     let r = b.inst_results(call)[0];
     b.ins().brif(r, done, &[], slow, &[]);
 
@@ -527,12 +771,18 @@ fn window_fault(
     b.ins().ireduce(i32t, r)
 }
 
+/// WINDOWSTART's bits as they come from window `wb` on (its low four bits),
+/// twice round.
+fn windows_from(b: &mut FunctionBuilder, ws: Value, wb: Value) -> Value {
+    let twice = b.ins().ishl_imm_u(ws, 16);
+    let twice = b.ins().bor(ws, twice);
+    b.ins().rotr(twice, wb)
+}
+
 /// The distance from window `wb` to the next live one, as
 /// [`window_distance`] has it.
 fn distance_ahead(b: &mut FunctionBuilder, ws: Value, wb: Value) -> Value {
-    let twice = b.ins().ishl_imm_u(ws, 16);
-    let twice = b.ins().bor(ws, twice);
-    let ahead = b.ins().ushr(twice, wb);
+    let ahead = windows_from(b, ws, wb);
     let ahead = b.ins().ushr_imm_u(ahead, 1);
     let ahead = b.ins().ctz(ahead);
     b.ins().iadd_imm_s(ahead, 1)
@@ -540,25 +790,27 @@ fn distance_ahead(b: &mut FunctionBuilder, ws: Value, wb: Value) -> Value {
 
 /// RETW as the interpreter runs it when a0 holds the call size, after filling
 /// the caller's window if it is not live. For a frame from before the window
-/// ABI, the chain leaves before it.
+/// ABI, or where windows are not checked, the chain leaves before it.
 fn build_retw_exit(b: &mut FunctionBuilder, ptr: Type, conv: CallConv, p: &[Value]) {
-    let (cpu, cx, ccount, dist, at) = (p[0], p[1], p[2], p[3], p[5]);
+    let (cpu, regs, at, ccount, dist) = (p[0], p[2], p[3], p[4], p[5]);
     let t = trusted();
     let i32t = types::I32;
-    let wb = b.ins().load(i32t, t, cpu, OFF_WINDOWBASE);
     let ws = b.ins().load(i32t, t, cpu, OFF_WINDOWSTART);
-    let off = b.ins().uextend(ptr, wb);
-    let off = b.ins().ishl_imm_u(off, 4);
-    let regs = b.ins().iadd(cpu, off);
-    let a0 = b.ins().load(i32t, t, regs, OFF_AR);
+    let a0 = b.ins().load(i32t, t, regs, 0);
 
-    let n = b.ins().ushr_imm_u(a0, 30);
-    let ret_wb = b.ins().isub(wb, n);
-    let ret_wb = b.ins().band_imm_u(ret_wb, 15);
-    let live = b.ins().ushr(ws, ret_wb);
-    let live = b.ins().band_imm_u(live, 1);
-    let sized = b.ins().icmp_imm_u(IntCC::NotEqual, n, 0);
-    let ok = b.ins().uextend(i32t, sized);
+    // The call size, as bytes between the two windows' registers.
+    let back = b.ins().ushr_imm_u(a0, 30 - ROW.trailing_zeros() as i64);
+    let back = b.ins().band_imm_u(back, 3 * ROW as i64);
+    let wide = b.ins().uextend(ptr, back);
+    let caller = b.ins().isub(regs, wide);
+    let ret_wb = window_at(b, caller);
+    let live = windows_from(b, ws, ret_wb);
+    let sized = b.ins().icmp_imm_u(IntCC::NotEqual, back, 0);
+    let checked = b
+        .ins()
+        .icmp_imm_s(IntCC::SignedLessThanOrEqual, dist, window::FARTHEST as i64);
+    let ok = b.ins().band(sized, checked);
+    let ok = b.ins().uextend(i32t, ok);
     let ok = b.ins().band(ok, live);
     let go = b.create_block();
     let after = b.append_block_param(go, i32t);
@@ -569,30 +821,25 @@ fn build_retw_exit(b: &mut FunctionBuilder, ptr: Type, conv: CallConv, p: &[Valu
         .brif(ok, go, &[ccount.into(), ws.into()], fault, &[]);
 
     b.switch_to_block(fault);
+    store_window(b, cpu, regs);
     let filled = window_fault(b, ptr, conv, window::underflow, p);
     let refilled = b.ins().load(i32t, t, cpu, OFF_WINDOWSTART);
     b.ins().jump(go, &[filled.into(), refilled.into()]);
 
     b.switch_to_block(go);
     let (ccount, ws) = (after, ws_after);
-    let one = b.ins().iconst(i32t, 1);
-    let mine = b.ins().ishl(one, wb);
+    let wb = window_at(b, regs);
+    let mine = window_bits(b, 1, wb);
     let ws = b.ins().band_not(ws, mine);
     b.ins().store(t, ws, cpu, OFF_WINDOWSTART);
-    b.ins().store(t, ret_wb, cpu, OFF_WINDOWBASE);
 
-    // The distance from the new window to the next live one, where windows
-    // are checked at all.
-    let ahead = distance_ahead(b, ws, ret_wb);
-    let unchecked = b.ins().icmp_imm_s(IntCC::SignedGreaterThan, dist, 16);
-    let dist = b.ins().select(unchecked, dist, ahead);
-
+    let dist = distance_ahead(b, ws, ret_wb);
     let pc = b.ins().band_imm_u(a0, 0x3FFF_FFFF);
     let region = b.ins().band_imm_u(at, 0xC000_0000);
     let pc = b.ins().bor(pc, region);
     store_transfer(b, cpu, at, pc);
     let ccount = b.ins().iadd_imm_s(ccount, 1);
-    go_dynamic(b, ptr, cpu, cx, ccount, dist, pc);
+    go_dynamic(b, ptr, cpu, ccount, caller, dist, pc);
 }
 
 pub struct Compiler {
@@ -634,34 +881,73 @@ impl Compiler {
     }
 
     /// Compile a trace. `links` is the address of its links, one for each of
-    /// [`link_exits`] in order.
-    pub fn compile(&mut self, trace: &Trace, links: usize) -> Result<TraceFn, String> {
+    /// [`link_exits`] in order; `sites` that of its [`sites`].
+    pub fn compile(
+        &mut self,
+        trace: &Trace,
+        links: usize,
+        sites: usize,
+    ) -> Result<TraceFn, String> {
+        self.build(trace, links, sites, false)
+    }
+
+    /// Compile a trace's stepping version, which begins at any of its
+    /// instructions ([`Ctx::at`]) and stops after any, when time is up. Each
+    /// instruction finds everything in the CPU and leaves it there. For
+    /// events and the ends of batches, which come anywhere in a trace.
+    pub fn compile_steps(
+        &mut self,
+        trace: &Trace,
+        links: usize,
+        sites: usize,
+    ) -> Result<TraceFn, String> {
+        self.build(trace, links, sites, true)
+    }
+
+    fn build(
+        &mut self,
+        trace: &Trace,
+        links: usize,
+        sites: usize,
+        steps: bool,
+    ) -> Result<TraceFn, String> {
         let insns = &trace.insns;
         let ptr = self.ptr;
         let i32t = types::I32;
         let sig = trace_signature(ptr);
         self.ctx.func.signature = sig.clone();
-        let exec_sig = self.signature(&[ptr, ptr, i32t, ptr], None);
-        let step_sig = self.signature(&[ptr, ptr, i32t, ptr], Some(i32t));
-        let fault_sig = self.signature(&[ptr, ptr, i32t, i32t], Some(types::I64));
+        let exec_sig = self.signature(&[ptr, i32t, ptr], None);
+        let step_sig = self.signature(&[ptr, i32t, ptr], Some(i32t));
+        let load_sig = self.signature(&[ptr, i32t, i32t, ptr], Some(types::I64));
+        let store_sig = self.signature(&[ptr, i32t, i32t, ptr, i32t], Some(types::I64));
+        let fault_sig = self.signature(&[ptr, i32t, i32t], Some(types::I64));
         let irq_due_sig = self.signature(&[ptr, i32t], Some(i32t));
-        let distance_sig = self.signature(&[ptr, ptr], Some(i32t));
+        let distance_sig = self.signature(&[ptr], Some(i32t));
+        let rotated_sig = self.signature(&[ptr, ptr], Some(i32t));
 
         let mut b = FunctionBuilder::new(&mut self.ctx.func, &mut self.fctx);
         let sigs = Sigs {
             trace: b.import_signature(sig.clone()),
             dyn_exit: b.import_signature(dyn_exit_signature(ptr)),
             retw_exit: b.import_signature(retw_exit_signature(ptr)),
+            late_exit: b.import_signature(late_exit_signature(ptr)),
             exec: b.import_signature(exec_sig),
             step: b.import_signature(step_sig),
+            load: b.import_signature(load_sig),
+            store: b.import_signature(store_sig),
             fault: b.import_signature(fault_sig),
             irq_due: b.import_signature(irq_due_sig),
             distance: b.import_signature(distance_sig),
+            rotated: b.import_signature(rotated_sig),
         };
-        Emitter::new(&mut b, ptr, trace, links, self.stubs, sigs).trace(&mut b);
+        if steps {
+            Emitter::new(&mut b, ptr, trace, links, sites, self.stubs, sigs, true).steps(&mut b);
+        } else {
+            Emitter::new(&mut b, ptr, trace, links, sites, self.stubs, sigs, false).trace(&mut b);
+        }
         b.seal_all_blocks();
         b.finalize(self.frontend);
-        let dump = self.dump == Some(insns[0].pc);
+        let dump = self.dump == Some(insns[0].pc) && !steps;
         if dump {
             for i in insns {
                 eprintln!("; {:#010x} {:?} {:?} {:?}", i.pc, i.op, i.into, i.reach);
@@ -672,7 +958,8 @@ impl Compiler {
         // Named for the guest code, which profilers then show: the PC,
         // the length and a serial number.
         self.count += 1;
-        let name = format!("x{:08x}_{}_{}", insns[0].pc, insns.len(), self.count);
+        let kind = if steps { "s" } else { "x" };
+        let name = format!("{kind}{:08x}_{}_{}", insns[0].pc, insns.len(), self.count);
         let id = self
             .module
             .declare_function(&name, Linkage::Local, &sig)
@@ -702,14 +989,20 @@ struct Sigs {
     trace: SigRef,
     dyn_exit: SigRef,
     retw_exit: SigRef,
+    late_exit: SigRef,
     exec: SigRef,
     step: SigRef,
+    /// [`helpers::load`]'s and [`helpers::store`]'s.
+    load: SigRef,
+    store: SigRef,
     /// [`window::overflow`]'s.
     fault: SigRef,
     /// [`helpers::irq_due`]'s.
     irq_due: SigRef,
     /// [`window::distance`]'s.
     distance: SigRef,
+    /// [`window::rotated`]'s.
+    rotated: SigRef,
 }
 
 /// PS as the trace knows it: the bits of `base` (the CPU's, if None), but
@@ -721,8 +1014,15 @@ struct PsState {
     /// PS.OWB is the window at this offset from the trace's first.
     owb: Option<i32>,
     intlevel: Option<u8>,
-    /// The CPU's copy is out of date.
-    dirty: bool,
+    /// Where the CPU's copy is out of date ([`PsState::CALLINC`],
+    /// [`PsState::OWB`], or anywhere).
+    dirty: u8,
+}
+
+impl PsState {
+    const CALLINC: u8 = 1;
+    const OWB: u8 = 2;
+    const ALL: u8 = 4;
 }
 
 /// SAR.
@@ -754,13 +1054,17 @@ struct Near {
 struct State {
     /// The window, as an offset from the trace's first.
     w: i32,
-    /// The CPU's WINDOWBASE, likewise.
-    stored_w: i32,
+    /// The CPU's WINDOWBASE, likewise, if it is up to date.
+    stored_w: Option<i32>,
     /// Registers, by offset from the first window's a0, modulo 64.
     regs: [Option<Value>; 64],
-    /// The CPU's address plus the offset in `ar` of each window's a0.
-    quads: [Option<Value>; 16],
-    wb0: Option<Value>,
+    /// Those the CPU's copy is out of date for (bits by the same index):
+    /// the trace writes them again before it is needed.
+    pending: u64,
+    /// Where each window's registers were last, in rows from the first
+    /// window's. They are not elsewhere while the trace runs, but where a
+    /// spill turned the ring; nothing is then pending.
+    rows: [i32; 16],
     /// WINDOWSTART as last loaded or stored, and the windows it lacks or has
     /// too many (bits by offset from the first window, modulo 16).
     ws: Option<Value>,
@@ -784,8 +1088,40 @@ struct State {
     reach: i32,
     /// Windows are checked, and overflows vectored: ENTRY may run.
     vectored: bool,
+    /// Windows are checked: RETW may run.
+    checked: bool,
     /// The distance from the first window to the next live one ahead.
     dist: Value,
+}
+
+impl State {
+    /// At a trace's start: all is in the CPU, and its window is live.
+    fn new(dist: Value) -> State {
+        State {
+            w: 0,
+            stored_w: None,
+            regs: [None; 64],
+            pending: 0,
+            rows: [0; 16],
+            ws: None,
+            ws_set: 0,
+            ws_clear: 0,
+            ws_had: 1,
+            live: 1,
+            ps: PsState::default(),
+            callinc: None,
+            sar: SarState::Memory,
+            sar_dirty: false,
+            scompare1: None,
+            lend: None,
+            lbeg: None,
+            near: HashMap::new(),
+            reach: 0,
+            vectored: false,
+            checked: false,
+            dist,
+        }
+    }
 }
 
 struct Emitter<'a> {
@@ -794,7 +1130,6 @@ struct Emitter<'a> {
     /// [`Trace::loops`].
     loops: bool,
     cpu: Value,
-    ctx: Value,
     /// CCOUNT before the first instruction, less the window vectors run
     /// since.
     ccount0: Value,
@@ -802,9 +1137,11 @@ struct Emitter<'a> {
     left0: Value,
     /// The link followed to the trace.
     link: Value,
-    /// Where the trace begins: `(ccount, limit, dist, link)`.
+    /// The first window's registers.
+    regs: Value,
+    /// Where the trace begins: `(ccount, limit, regs, dist, link)`.
     head: Block,
-    /// Where it leaves for Rust: `(ccount, the return value)`.
+    /// Where it leaves for Rust: `(ccount, regs, the return value)`.
     leave: Block,
     st: State,
     /// Values known when compiling.
@@ -813,18 +1150,61 @@ struct Emitter<'a> {
     derived: HashMap<Value, (Value, i64)>,
     /// Values PS had here, all with the same [`PS_CHECKED`] bits.
     ps_values: HashSet<Value>,
-    /// The host address of guest address 0 in [`DATA_SRAM`].
-    data_sram: Option<Value>,
+    /// [`Self::sram`], once loaded.
+    sram: Option<Value>,
     /// `sites[i]` says where the trace is before instruction `i` (from 1).
     sites: usize,
     links: usize,
     exits: Vec<LinkExit>,
+    /// [`rewritten`].
+    rewritten: Vec<bool>,
+    /// The instruction being emitted.
+    at: usize,
+    /// This is the stepping version.
+    steps: bool,
+    /// This is not, but there can be one, to go on in where there is too
+    /// little time for the trace.
+    stepped: bool,
+    /// Windows were checked when recorded: the first look at the windows
+    /// ahead is one that proves it.
+    ranged: bool,
     stubs: Stubs,
     sigs: Sigs,
 }
 
-/// Where a trace is before each of its instructions, and after its last.
-fn sites(insns: &[Insn]) -> Vec<Link> {
+/// Whether what each instruction writes to a register is written over later
+/// in the trace, before anything that needs the CPU's copy. The register is
+/// then only stored by the exits between.
+fn rewritten(insns: &[Insn]) -> Vec<bool> {
+    let mut rewritten = vec![false; insns.len()];
+    let mut writers = [None; 64];
+    let mut w = 0i32;
+    for (i, insn) in insns.iter().enumerate() {
+        let looks_ahead = matches!(insn.op, Op::Wsr(_, SrTarget::Ps)) && insn.size == 1;
+        if insn.calls_out() || looks_ahead || matches!(insn.op, Op::Rotw(_)) {
+            writers = [None; 64];
+        }
+        if matches!(insn.op, Op::Entry(..)) {
+            w += insn.size as i32;
+        }
+        if let Some(r) = insn.writes() {
+            let slot = (w * 4 + r as i32) as usize & 63;
+            if let Some(before) = writers[slot].replace(i) {
+                rewritten[before] = true;
+            }
+        }
+        match insn.op {
+            Op::Retw => w -= insn.size as i32,
+            Op::Rotw(n) => w += n,
+            _ => {}
+        }
+    }
+    rewritten
+}
+
+/// Where trace `trace` is before each of its instructions, and after its
+/// last.
+pub fn sites(insns: &[Insn], trace: u32) -> Vec<Site> {
     let none = Link {
         code: 0,
         pc: 0,
@@ -832,11 +1212,14 @@ fn sites(insns: &[Insn]) -> Vec<Link> {
         written: false,
         never: true,
         queued: false,
+        at: 0,
+        trace,
     };
-    let after = insns.iter().map(|insn| Link {
+    let after = insns.iter().enumerate().map(|(i, insn)| Link {
         pc: insn.next(),
         prev_pc: insn.pc,
         written: insn.into.is_some(),
+        at: i as u32 + 1,
         ..none
     });
     std::iter::once(none).chain(after).collect()
@@ -850,13 +1233,16 @@ fn window_bits(b: &mut FunctionBuilder, mask: u16, wb: Value) -> Value {
 }
 
 impl<'a> Emitter<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         b: &mut FunctionBuilder,
         ptr: Type,
         trace: &'a Trace,
         links: usize,
+        sites: usize,
         stubs: Stubs,
         sigs: Sigs,
+        steps: bool,
     ) -> Emitter<'a> {
         let insns = &trace.insns[..];
         let i32t = types::I32;
@@ -866,63 +1252,50 @@ impl<'a> Emitter<'a> {
         let p = b.block_params(entry).to_vec();
 
         let head = b.create_block();
-        for ty in [i32t, i32t, i32t, ptr] {
+        for ty in [ptr, ptr, i32t, i32t, i32t] {
             b.append_block_param(head, ty);
         }
+        let (link, regs, ccount, dist) = (p[1], p[2], p[4], p[5]);
+        // A loop no longer matters where only one instruction runs at a time.
+        let left = if steps {
+            time_left(b, p[0], CTX_REAL_LIMIT, ccount)
+        } else {
+            p[3]
+        };
         b.ins()
-            .jump(head, &[p[2].into(), p[3].into(), p[4].into(), p[5].into()]);
+            .jump(head, &[link, regs, left, ccount, dist].map(Into::into));
         let leave = b.create_block();
         b.append_block_param(leave, i32t);
+        b.append_block_param(leave, ptr);
         b.append_block_param(leave, types::I64);
         b.set_cold_block(leave);
 
         b.switch_to_block(head);
         let h = b.block_params(head).to_vec();
-        let left0 = b.ins().isub(h[1], h[0]);
-
-        // The code points at them, and lives as long as the process.
-        let sites = Box::leak(sites(insns).into_boxed_slice()).as_ptr() as usize;
         Emitter {
             ptr,
             insns,
-            loops: trace.loops,
+            loops: trace.loops && !steps,
             cpu: p[0],
-            ctx: p[1],
-            ccount0: h[0],
-            left0,
-            link: h[3],
+            ccount0: h[3],
+            left0: h[2],
+            regs: h[1],
+            link: h[0],
             head,
             leave,
-            st: State {
-                w: 0,
-                stored_w: 0,
-                regs: [None; 64],
-                quads: [None; 16],
-                wb0: None,
-                ws: None,
-                ws_set: 0,
-                ws_clear: 0,
-                ws_had: 1,
-                live: 1,
-                ps: PsState::default(),
-                callinc: None,
-                sar: SarState::Memory,
-                sar_dirty: false,
-                scompare1: None,
-                lend: None,
-                lbeg: None,
-                near: HashMap::new(),
-                reach: 0,
-                vectored: false,
-                dist: h[2],
-            },
+            st: State::new(h[4]),
             consts: HashMap::new(),
             derived: HashMap::new(),
             ps_values: HashSet::new(),
-            data_sram: None,
+            sram: None,
             sites,
             links,
             exits: link_exits(insns),
+            rewritten: rewritten(insns),
+            at: 0,
+            steps,
+            stepped: !steps && trace.steps(),
+            ranged: trace.checked,
             stubs,
             sigs,
         }
@@ -932,27 +1305,73 @@ impl<'a> Emitter<'a> {
         self.head_check(b);
         let mut check = false;
         for i in 0..self.insns.len() {
-            if check || i > 0 && i % CHECKPOINT == 0 {
+            if check || !self.stepped && i > 0 && i % CHECKPOINT == 0 {
                 self.checkpoint(b, i);
             }
             self.insn(b, i);
-            // A helper may have moved the timer event.
-            check = self.calls_out(i);
+            check = self.rechecks(i);
         }
+        self.leaving(b);
+    }
 
+    /// The stepping version ([`Compiler::compile_steps`]).
+    fn steps(mut self, b: &mut FunctionBuilder) {
+        let i32t = types::I32;
+        let n = self.insns.len();
+        let steps: Vec<Block> = (0..n)
+            .map(|_| {
+                let step = b.create_block();
+                for ty in [i32t, i32t, i32t, self.ptr] {
+                    b.append_block_param(step, ty);
+                }
+                step
+            })
+            .collect();
+        let at = b.ins().load(i32t, trusted(), self.cpu, CTX_AT);
+        let ccount0 = b.ins().isub(self.ccount0, at);
+        let left0 = b.ins().iadd(self.left0, at);
+        let args = [ccount0, left0, self.st.dist, self.regs].map(Into::into);
+        let calls: Vec<_> = steps
+            .iter()
+            .map(|&step| b.func.dfg.block_call(step, &args))
+            .collect();
+        let table = JumpTableData::new(calls[0], &calls);
+        let table = b.create_jump_table(table);
+        b.ins().br_table(at, table);
+
+        for i in 0..n {
+            b.switch_to_block(steps[i]);
+            let p = b.block_params(steps[i]).to_vec();
+            (self.ccount0, self.left0, self.regs) = (p[0], p[1], p[3]);
+            self.st = State::new(p[2]);
+            self.consts.clear();
+            self.derived.clear();
+            self.ps_values.clear();
+            self.sram = None;
+            let over = b
+                .ins()
+                .icmp_imm_s(IntCC::SignedLessThan, self.left0, i as i64 + 1);
+            self.exit_if(b, over, |e, b| e.exit_before(b, i, 0));
+
+            self.insn(b, i);
+            if i + 1 < n {
+                self.flush(b);
+                let dist = self.dist(b);
+                let regs = self.regs(b);
+                let args = [self.ccount0, self.left0, dist, regs].map(Into::into);
+                b.ins().jump(steps[i + 1], &args);
+            }
+        }
+        self.leaving(b);
+    }
+
+    /// Return to Rust.
+    fn leaving(&mut self, b: &mut FunctionBuilder) {
         b.switch_to_block(self.leave);
         let p = b.block_params(self.leave).to_vec();
         b.ins().store(trusted(), p[0], self.cpu, OFF_CCOUNT);
-        b.ins().return_(&[p[1]]);
-    }
-
-    /// Whether instruction `i` runs as a helper the trace goes on after.
-    fn calls_out(&self, i: usize) -> bool {
-        match self.insns[i].op {
-            Op::Helper(_) | Op::LoadLit(..) => true,
-            Op::Load(..) | Op::Store(..) | Op::S32c1i(..) => self.insns[i].reach == Reach::Device,
-            _ => false,
-        }
+        store_window(b, self.cpu, p[1]);
+        b.ins().return_(&[p[2]]);
     }
 
     // ===== Constants and registers =====
@@ -963,33 +1382,23 @@ impl<'a> Emitter<'a> {
         value
     }
 
-    /// WINDOWBASE at the trace's start.
-    fn wb0(&mut self, b: &mut FunctionBuilder) -> Value {
-        if let Some(v) = self.st.wb0 {
-            return v;
-        }
-        let v = b
-            .ins()
-            .load(types::I32, trusted(), self.cpu, OFF_WINDOWBASE);
-        // Offset 0 is the trace's first window even if it has moved on.
-        let v = if self.st.stored_w == 0 {
-            v
-        } else {
-            let v = b.ins().iadd_imm_s(v, -self.st.stored_w as i64);
-            b.ins().band_imm_u(v, 15)
-        };
-        self.st.wb0 = Some(v);
-        v
+    /// The current window's registers.
+    fn regs(&self, b: &mut FunctionBuilder) -> Value {
+        self.regs_of(b, self.st.w)
     }
 
-    /// The window at offset `w`.
-    fn window(&mut self, b: &mut FunctionBuilder, w: i32) -> Value {
-        let wb0 = self.wb0(b);
+    /// Those of the window at offset `w`.
+    fn regs_of(&self, b: &mut FunctionBuilder, w: i32) -> Value {
         if w == 0 {
-            return wb0;
+            return self.regs;
         }
-        let v = b.ins().iadd_imm_s(wb0, w as i64);
-        b.ins().band_imm_u(v, 15)
+        b.ins().iadd_imm_s(self.regs, w as i64 * ROW as i64)
+    }
+
+    /// The window at offset `w`, in the low four bits.
+    fn window(&self, b: &mut FunctionBuilder, w: i32) -> Value {
+        let regs = self.regs_of(b, w);
+        window_at(b, regs)
     }
 
     /// Where a register of the current window is, as an index into
@@ -998,39 +1407,45 @@ impl<'a> Emitter<'a> {
         (self.st.w * 4 + r as i32) as usize & 63
     }
 
-    /// The address and offset of a register.
-    fn place(&mut self, b: &mut FunctionBuilder, slot: usize) -> (Value, i32) {
-        let q = slot / 4;
-        let base = match self.st.quads[q] {
-            Some(v) => v,
-            None => {
-                let w = self.window(b, q as i32);
-                let w = b.ins().uextend(self.ptr, w);
-                let off = b.ins().ishl_imm_u(w, 4);
-                let v = b.ins().iadd(self.cpu, off);
-                self.st.quads[q] = Some(v);
-                v
-            }
-        };
-        (base, OFF_AR + 4 * (slot % 4) as i32)
+    /// [`Self::slot`], for an access.
+    fn reach(&mut self, r: u8) -> usize {
+        let slot = self.slot(r);
+        let row = self.st.w + r as i32 / 4;
+        debug_assert!(r < 4 || row <= self.st.reach, "a{r} may be elsewhere");
+        self.st.rows[slot / 4] = row;
+        slot
+    }
+
+    /// A register's offset from the first window's.
+    fn place(&self, slot: usize) -> i32 {
+        self.st.rows[slot / 4] * ROW as i32 + 4 * (slot % 4) as i32
     }
 
     fn get(&mut self, b: &mut FunctionBuilder, r: u8) -> Value {
-        let slot = self.slot(r);
+        let slot = self.reach(r);
         if let Some(v) = self.st.regs[slot] {
             return v;
         }
-        let (base, off) = self.place(b, slot);
-        let v = b.ins().load(types::I32, trusted(), base, off);
+        let off = self.place(slot);
+        let v = b.ins().load(types::I32, trusted(), self.regs, off);
         self.st.regs[slot] = Some(v);
         v
     }
 
     fn set(&mut self, b: &mut FunctionBuilder, r: u8, v: Value) {
-        let slot = self.slot(r);
-        let (base, off) = self.place(b, slot);
-        b.ins().store(trusted(), v, base, off);
+        let slot = self.reach(r);
         self.st.regs[slot] = Some(v);
+        if self.rewritten[self.at] {
+            self.st.pending |= 1 << slot;
+        } else {
+            self.st.pending &= !(1 << slot);
+            self.store_slot(b, slot, v);
+        }
+    }
+
+    fn store_slot(&mut self, b: &mut FunctionBuilder, slot: usize, v: Value) {
+        let off = self.place(slot);
+        b.ins().store(trusted(), v, self.regs, off);
     }
 
     // ===== PS and SAR =====
@@ -1062,14 +1477,17 @@ impl<'a> Emitter<'a> {
             v = b.ins().bor_imm_u(v, set as i64);
         }
         if let Some(w) = ps.owb {
-            let w = self.window(b, w);
-            let w = b.ins().ishl_imm_u(w, ps::OWB_SHIFT as i64);
+            let at = self.regs_of(b, w);
+            let at = b.ins().ireduce(types::I32, at);
+            let shift = ps::OWB_SHIFT - ROW.trailing_zeros();
+            let w = b.ins().ishl_imm_u(at, shift as i64);
+            let w = b.ins().band_imm_u(w, 0xF << ps::OWB_SHIFT);
             v = b.ins().bor(v, w);
         }
         self.ps_values.insert(v);
         self.st.ps = PsState {
             base: Some(v),
-            dirty: ps.dirty,
+            dirty: if ps.dirty == 0 { 0 } else { PsState::ALL },
             ..PsState::default()
         };
         v
@@ -1078,7 +1496,7 @@ impl<'a> Emitter<'a> {
     fn set_callinc(&mut self, n: u8) {
         self.st.callinc = Some(n);
         self.st.ps.callinc = Some(n);
-        self.st.ps.dirty = true;
+        self.st.ps.dirty |= PsState::CALLINC;
     }
 
     /// SAR as a value, 0..63.
@@ -1111,14 +1529,16 @@ impl<'a> Emitter<'a> {
     // ===== Exits =====
 
     /// Store what the trace only tracks: the CPU is then as the
-    /// instructions so far left it, but for PC and CCOUNT.
+    /// instructions so far left it, but for PC, CCOUNT and WINDOWBASE.
     fn flush(&mut self, b: &mut FunctionBuilder) {
         let t = trusted();
-        if self.st.ps.dirty {
-            let v = self.ps(b);
-            b.ins().store(t, v, self.cpu, OFF_PS);
-            self.st.ps.dirty = false;
+        while self.st.pending != 0 {
+            let slot = self.st.pending.trailing_zeros() as usize;
+            let v = self.st.regs[slot].expect("a pending register's value");
+            self.store_slot(b, slot, v);
+            self.st.pending &= self.st.pending - 1;
         }
+        self.flush_ps(b);
         if self.st.sar_dirty {
             let v = self.sar(b);
             b.ins().store(t, v, self.cpu, OFF_SAR);
@@ -1126,7 +1546,7 @@ impl<'a> Emitter<'a> {
         }
         if self.st.ws_set | self.st.ws_clear != 0 {
             let mut ws = self.windowstart(b);
-            let wb0 = self.wb0(b);
+            let wb0 = self.window(b, 0);
             if self.st.ws_set != 0 {
                 let bits = window_bits(b, self.st.ws_set, wb0);
                 ws = b.ins().bor(ws, bits);
@@ -1141,11 +1561,53 @@ impl<'a> Emitter<'a> {
             self.st.ws_clear = 0;
             self.st.ws_had = self.st.live;
         }
-        if self.st.w != self.st.stored_w {
-            let wb = self.window(b, self.st.w);
-            b.ins().store(t, wb, self.cpu, OFF_WINDOWBASE);
-            self.st.stored_w = self.st.w;
+    }
+
+    fn flush_ps(&mut self, b: &mut FunctionBuilder) {
+        let t = trusted();
+        let ps = self.st.ps;
+        if ps.dirty == 0 {
+            return;
         }
+        if ps.dirty & PsState::ALL != 0 || !self.st.checked {
+            let v = self.ps(b);
+            b.ins().store(t, v, self.cpu, OFF_PS);
+            self.st.ps.dirty = 0;
+            return;
+        }
+
+        // A call or an ENTRY changes one field, which is all there is in its
+        // byte but for WOE, set.
+        if ps.dirty & PsState::CALLINC != 0 {
+            let n = ps.callinc.expect("what a call set");
+            let v = b.ins().iconst(types::I8, callinc_byte(n));
+            b.ins().store(t, v, self.cpu, OFF_PS_CALLINC);
+        }
+        if ps.dirty & PsState::OWB != 0 {
+            let w = self.window(b, ps.owb.expect("what ENTRY set"));
+            let w = b.ins().band_imm_u(w, 15);
+            b.ins().istore8(t, w, self.cpu, OFF_PS_OWB);
+        }
+        match ps.base {
+            Some(_) => self.st.ps.dirty = 0,
+            None => self.st.ps = PsState::default(),
+        }
+    }
+
+    /// [`Self::flush`], and WINDOWBASE, for a call to Rust that looks.
+    fn flush_all(&mut self, b: &mut FunctionBuilder) {
+        self.flush(b);
+        if self.st.stored_w != Some(self.st.w) {
+            let regs = self.regs(b);
+            store_window(b, self.cpu, regs);
+            self.st.stored_w = Some(self.st.w);
+        }
+    }
+
+    /// Return `r` to Rust, with CCOUNT.
+    fn leave(&self, b: &mut FunctionBuilder, ccount: Value, r: Value) {
+        let regs = self.regs(b);
+        b.ins().jump(self.leave, &[ccount, regs, r].map(Into::into));
     }
 
     /// WINDOWSTART, but for the pending changes.
@@ -1170,6 +1632,12 @@ impl<'a> Emitter<'a> {
         let side = b.create_block();
         let on = b.create_block();
         b.set_cold_block(side);
+        // What goes on in a cold block is as cold.
+        if b.current_block()
+            .is_some_and(|here| b.func.layout.is_cold(here))
+        {
+            b.set_cold_block(on);
+        }
         b.ins().brif(cond, side, &[], on, &[]);
 
         b.switch_to_block(side);
@@ -1181,10 +1649,10 @@ impl<'a> Emitter<'a> {
     /// from.
     fn apart(&mut self, f: impl FnOnce(&mut Self)) {
         let state = self.st.clone();
-        let data_sram = self.data_sram;
+        let sram = self.sram;
         f(self);
         self.st = state;
-        self.data_sram = data_sram;
+        self.sram = sram;
     }
 
     /// CCOUNT with `k` of the trace's instructions run.
@@ -1212,15 +1680,36 @@ impl<'a> Emitter<'a> {
         if flags != 0 {
             r = b.ins().bor_imm_u(r, flags as i64);
         }
-        b.ins().jump(self.leave, &[ccount.into(), r.into()]);
+        self.leave(b, ccount, r);
+    }
+
+    /// Leave before instruction `k`, for want of time to go on to the next
+    /// checkpoint.
+    fn exit_late(&mut self, b: &mut FunctionBuilder, k: usize) {
+        self.flush(b);
+        let (regs, ccount, dist) = self.passed_on(b, k);
+        let link = self.site(b, k);
+        let at = self.sites + k * std::mem::size_of::<Site>();
+        let site = b.ins().iconst(self.ptr, at as i64);
+        let stub = b.ins().iconst(self.ptr, self.stubs.late_exit as i64);
+        b.ins().return_call_indirect(
+            self.sigs.late_exit,
+            stub,
+            &[self.cpu, link, regs, site, ccount, dist],
+        );
     }
 
     /// The distance from the current window to the next live one.
     fn dist(&self, b: &mut FunctionBuilder) -> Value {
-        if self.st.w == 0 {
-            return self.st.dist;
-        }
-        b.ins().iadd_imm_s(self.st.dist, -self.st.w as i64)
+        bump(b, self.st.dist, -self.st.w)
+    }
+
+    /// What every exit into the chain passes on, with `k` instructions run:
+    /// the window's registers, CCOUNT and the distance.
+    fn passed_on(&self, b: &mut FunctionBuilder, k: usize) -> (Value, Value, Value) {
+        let regs = bump(b, self.regs, self.st.w * ROW as i32);
+        let ccount = bump(b, self.ccount0, k as i32);
+        (regs, ccount, self.dist(b))
     }
 
     /// Leave after instruction `i` by its link for `taken`.
@@ -1233,35 +1722,34 @@ impl<'a> Emitter<'a> {
         self.flush(b);
         let at = self.links + n * std::mem::size_of::<Link>();
         let link = b.ins().iconst(self.ptr, at as i64);
-        let ccount = self.ccount(b, i + 1);
         if !self.current_live() {
             // Where the interpreter must run, it may be.
-            b.ins().jump(self.leave, &[ccount.into(), link.into()]);
+            let ccount = self.ccount(b, i + 1);
+            self.leave(b, ccount, link);
             return;
         }
-        let dist = self.dist(b);
+        let (regs, ccount, dist) = self.passed_on(b, i + 1);
         let home = taken && self.loops && self.exits[n].target == self.insns[0].pc;
 
-        // Round a loop that the trace sees to the end of.
-        let insn = &self.insns[i];
-        let limit = if home && insn.lbeg.is_some() && !self.cuts(insn.fall()) {
-            CTX_REAL_LIMIT
-        } else {
-            CTX_LIMIT
-        };
-        let limit = b.ins().load(types::I32, trusted(), self.ctx, limit);
         if home {
-            b.ins().jump(
-                self.head,
-                &[ccount.into(), limit.into(), dist.into(), link.into()],
-            );
+            // Round a loop that the trace sees to the end of.
+            let insn = &self.insns[i];
+            let limit = if insn.lbeg.is_some() && !self.cuts(insn.fall()) {
+                CTX_REAL_LIMIT
+            } else {
+                CTX_LIMIT
+            };
+            let left = time_left(b, self.cpu, limit, ccount);
+            let args = [link, regs, left, ccount, dist];
+            b.ins().jump(self.head, &args.map(Into::into));
             return;
         }
+        let left = time_left(b, self.cpu, CTX_LIMIT, ccount);
         let code = b.ins().load(self.ptr, trusted(), link, LINK_CODE);
         b.ins().return_call_indirect(
             self.sigs.trace,
             code,
-            &[self.cpu, self.ctx, ccount, limit, dist, link],
+            &[self.cpu, link, regs, left, ccount, dist],
         );
     }
 
@@ -1272,7 +1760,7 @@ impl<'a> Emitter<'a> {
         store_transfer(b, self.cpu, prev, pc);
         let ccount = self.ccount(b, i + 1);
         let none = b.ins().iconst(types::I64, 0);
-        b.ins().jump(self.leave, &[ccount.into(), none.into()]);
+        self.leave(b, ccount, none);
     }
 
     /// Leave after instruction `i`, a transfer to a PC from a register.
@@ -1282,14 +1770,13 @@ impl<'a> Emitter<'a> {
             return;
         }
         self.flush(b);
-        let ccount = self.ccount(b, i + 1);
-        let dist = self.dist(b);
+        let (regs, ccount, dist) = self.passed_on(b, i + 1);
         let prev = b.ins().iconst(types::I32, self.insns[i].pc as i64);
         let stub = b.ins().iconst(self.ptr, self.stubs.dyn_exit as i64);
         b.ins().return_call_indirect(
             self.sigs.dyn_exit,
             stub,
-            &[self.cpu, self.ctx, ccount, dist, prev, pc],
+            &[self.cpu, prev, regs, pc, ccount, dist],
         );
     }
 
@@ -1302,25 +1789,47 @@ impl<'a> Emitter<'a> {
     /// Leave before instruction `i` by a stub that knows what to do there.
     fn exit_faulting(&mut self, b: &mut FunctionBuilder, i: usize, stub: usize) {
         self.flush(b);
-        let ccount = self.ccount(b, i);
-        let dist = self.dist(b);
+        let (regs, ccount, dist) = self.passed_on(b, i);
         let site = self.site(b, i);
         let pc = b.ins().iconst(types::I32, self.insns[i].pc as i64);
         let stub = b.ins().iconst(self.ptr, stub as i64);
         b.ins().return_call_indirect(
             self.sigs.retw_exit,
             stub,
-            &[self.cpu, self.ctx, ccount, dist, site, pc],
+            &[self.cpu, site, regs, pc, ccount, dist],
         );
     }
 
     /// The instructions the trace must have time for at `i`: up to the next
     /// checkpoint.
     fn next_check(&self, i: usize) -> usize {
-        let next = (i / CHECKPOINT + 1) * CHECKPOINT;
-        let called = (i..self.insns.len()).find(|&j| self.calls_out(j));
+        if self.steps {
+            return i + 1;
+        }
+        let next = if self.stepped {
+            self.insns.len()
+        } else {
+            (i / CHECKPOINT + 1) * CHECKPOINT
+        };
+        let called = (i..self.insns.len()).find(|&j| self.rechecks(j));
         next.min(self.insns.len())
             .min(called.map_or(usize::MAX, |j| j + 1))
+    }
+
+    /// Whether the trace looks at the time after instruction `i`: a helper
+    /// may have moved the timer event.
+    fn rechecks(&self, i: usize) -> bool {
+        self.insns[i].calls_out() && !self.direct(i)
+    }
+
+    /// Whether instruction `i` is a device access the trace makes itself
+    /// ([`helpers::load`]).
+    fn direct(&self, i: usize) -> bool {
+        let insn = &self.insns[i];
+        self.stepped
+            && i + 1 < self.insns.len()
+            && insn.reach == Reach::Device
+            && matches!(insn.op, Op::Load(_, _, _, 4, _) | Op::Store(_, _, _, 4))
     }
 
     /// Whether a loop ending at `lend` would cut the trace, or have looped
@@ -1338,14 +1847,17 @@ impl<'a> Emitter<'a> {
         let i32t = types::I32;
         let end = self.next_check(0) as i64;
         let body = b.create_block();
-        let left = b.append_block_param(body, i32t);
+        // Without checkpoints, only a helper looks at the time again, and
+        // then afresh.
+        let left = (!self.stepped).then(|| b.append_block_param(body, i32t));
         let late = b.create_block();
         b.set_cold_block(late);
         let over = b.ins().icmp_imm_s(IntCC::SignedLessThan, self.left0, end);
-        b.ins().brif(over, late, &[], body, &[self.left0.into()]);
+        let args: Vec<_> = left.map(|_| self.left0.into()).into_iter().collect();
+        b.ins().brif(over, late, &[], body, &args);
 
         b.switch_to_block(late);
-        let limit = b.ins().load(i32t, t, self.ctx, CTX_REAL_LIMIT);
+        let limit = b.ins().load(i32t, t, self.cpu, CTX_REAL_LIMIT);
         let real = b.ins().isub(limit, self.ccount0);
         let over = b.ins().icmp_imm_s(IntCC::SignedLessThan, real, end);
         let lcount = b.ins().load(i32t, t, self.cpu, OFF_LCOUNT);
@@ -1368,15 +1880,20 @@ impl<'a> Emitter<'a> {
         }
         let active = b.ins().icmp_imm_u(IntCC::NotEqual, lcount, 0);
         let cut = b.ins().band(cut, active);
-        let bad = b.ins().bor(over, cut);
-        self.exit_if(b, bad, |e, b| e.exit_before(b, 0, 0));
-        let past = b.ins().load(i32t, t, self.ctx, CTX_LIMIT);
+        let unseen = b
+            .ins()
+            .icmp_imm_u(IntCC::NotEqual, self.link, ENTERED as i64);
+        let cut = b.ins().band(cut, unseen);
+        self.exit_if(b, cut, |e, b| e.exit_before(b, 0, 0));
+        self.exit_if(b, over, |e, b| e.exit_late(b, 0));
+        let past = b.ins().load(i32t, t, self.cpu, CTX_LIMIT);
         let limit = b.ins().select(active, past, limit);
-        b.ins().store(t, limit, self.ctx, CTX_LIMIT);
-        b.ins().jump(body, &[real.into()]);
+        b.ins().store(t, limit, self.cpu, CTX_LIMIT);
+        let args: Vec<_> = left.map(|_| real.into()).into_iter().collect();
+        b.ins().jump(body, &args);
 
         b.switch_to_block(body);
-        self.left0 = left;
+        self.left0 = left.unwrap_or(self.left0);
     }
 
     /// Leave before instruction `i` unless there is time to run up to the
@@ -1386,7 +1903,7 @@ impl<'a> Emitter<'a> {
         let over = b
             .ins()
             .icmp_imm_s(IntCC::SignedLessThan, self.left0, end as i64);
-        self.exit_if(b, over, |e, b| e.exit_before(b, i, 0));
+        self.exit_if(b, over, |e, b| e.exit_late(b, i));
     }
 
     /// Whether the current window is known to be live. Others trust that a
@@ -1403,7 +1920,7 @@ impl<'a> Emitter<'a> {
         self.flush(b);
         let ws = self.windowstart(b);
         let wb = self.window(b, self.st.w);
-        let live = b.ins().ushr(ws, wb);
+        let live = windows_from(b, ws, wb);
         let live = b.ins().band_imm_u(live, 1);
         let dead = b.ins().icmp_imm_u(IntCC::Equal, live, 0);
         self.exit_if(b, dead, |e, b| e.exit_before(b, i, LEAVE_SLOW));
@@ -1417,7 +1934,7 @@ impl<'a> Emitter<'a> {
         let t = trusted();
         let i32t = types::I32;
         let reach = self.st.w + need;
-        self.flush(b);
+        self.flush_all(b);
         let look = b.create_block();
         for _ in 0..3 {
             b.append_block_param(look, i32t);
@@ -1428,9 +1945,7 @@ impl<'a> Emitter<'a> {
         b.switch_to_block(look);
         let p = b.block_params(look).to_vec();
         (self.ccount0, self.left0, self.st.dist) = (p[0], p[1], p[2]);
-        let bad = b
-            .ins()
-            .icmp_imm_s(IntCC::SignedLessThanOrEqual, self.st.dist, reach as i64);
+        let bad = self.blocked(b, reach, false);
         let fault = b.create_block();
         let on = b.create_block();
         b.ins().brif(bad, fault, &[], on, &[]);
@@ -1441,7 +1956,7 @@ impl<'a> Emitter<'a> {
         let f = b
             .ins()
             .iconst(self.ptr, window::overflow as *const () as i64);
-        let args = [self.ctx, self.cpu, ccount, pc];
+        let args = [self.cpu, ccount, pc];
         let call = b.ins().call_indirect(self.sigs.fault, f, &args);
         let r = b.inst_results(call)[0];
         let slow = b.ins().icmp_imm_u(IntCC::Equal, r, 0);
@@ -1450,15 +1965,15 @@ impl<'a> Emitter<'a> {
         // The CPU says where it is if there is no time to go on.
         let after = b.ins().ireduce(i32t, r);
         let ccount0 = b.ins().iadd_imm_s(after, -(i as i64));
-        let limit = b.ins().load(i32t, t, self.ctx, CTX_REAL_LIMIT);
+        let limit = b.ins().load(i32t, t, self.cpu, CTX_REAL_LIMIT);
         let left = b.ins().isub(limit, ccount0);
         let end = self.next_check(i) as i64;
         let over = b.ins().icmp_imm_s(IntCC::SignedLessThan, left, end);
         self.exit_if(b, over, |e, b| {
             let none = b.ins().iconst(types::I64, 0);
-            b.ins().jump(e.leave, &[after.into(), none.into()]);
+            e.leave(b, after, none);
         });
-        let dist = b.ins().load(i32t, t, self.ctx, CTX_DIST);
+        let dist = b.ins().load(i32t, t, self.cpu, CTX_DIST);
         let dist = b.ins().iadd_imm_s(dist, self.st.w as i64);
         b.ins()
             .jump(look, &[ccount0.into(), left.into(), dist.into()]);
@@ -1473,6 +1988,17 @@ impl<'a> Emitter<'a> {
         self.st.ws = None;
         self.st.ws_had = self.st.live;
         self.st.reach = reach;
+    }
+
+    /// Whether a window is live as far ahead as `reach` from the first, or,
+    /// if `proves`, windows are not checked.
+    fn blocked(&self, b: &mut FunctionBuilder, reach: i32, proves: bool) -> Value {
+        if proves {
+            let d = b.ins().iadd_imm_s(self.st.dist, -(reach as i64) - 1);
+            return b.ins().icmp_imm_u(IntCC::UnsignedGreaterThan, d, 63);
+        }
+        b.ins()
+            .icmp_imm_s(IntCC::SignedLessThanOrEqual, self.st.dist, reach as i64)
     }
 
     /// Leave before instruction `i` if a window in reach of it is live: it
@@ -1493,20 +2019,31 @@ impl<'a> Emitter<'a> {
             return;
         }
         let reach = reach.max(self.st.reach);
-        let bad = if entry && !self.st.vectored {
-            // Unchecked windows are out of range too.
-            let d = b.ins().iadd_imm_s(self.st.dist, -(reach as i64) - 1);
-            b.ins().icmp_imm_u(IntCC::UnsignedGreaterThan, d, 63)
-        } else {
-            b.ins()
-                .icmp_imm_s(IntCC::SignedLessThanOrEqual, self.st.dist, reach as i64)
-        };
+        let proves = !self.st.vectored && (entry || self.ranged);
+        let bad = self.blocked(b, reach, proves);
         self.exit_if(b, bad, |e, b| {
             let stub = e.stubs.overflow_exit;
             e.exit_faulting(b, i, stub);
         });
         self.st.reach = reach;
-        self.st.vectored |= entry;
+        self.st.vectored |= proves;
+        self.st.checked |= proves;
+    }
+
+    /// Leave before instruction `i`, for the interpreter, if it touches a
+    /// register of a live window that flexe does not check it for: the trace
+    /// has that register elsewhere.
+    fn check_unchecked(&mut self, b: &mut FunctionBuilder, i: usize) {
+        let ahead = self.insns[i].highest() as i32 / 4;
+        let reach = self.st.w + ahead;
+        if ahead == 0 || reach <= self.st.reach {
+            return;
+        }
+        let live = b
+            .ins()
+            .icmp_imm_s(IntCC::SignedLessThanOrEqual, self.st.dist, reach as i64);
+        self.exit_if(b, live, |e, b| e.exit_before(b, i, LEAVE_SLOW));
+        self.st.reach = reach;
     }
 
     // ===== Memory =====
@@ -1521,9 +2058,13 @@ impl<'a> Emitter<'a> {
         if let Some(&k) = self.consts.get(&v) {
             return self.k32(b, k.wrapping_add(imm as u32));
         }
-        let sum = b.ins().iadd_imm_s(v, imm as i64);
         let (root, off) = self.root(v);
-        self.derived.insert(sum, (root, off + imm as i64));
+        let off = off + imm as i64;
+        if off == 0 {
+            return root;
+        }
+        let sum = b.ins().iadd_imm_s(root, off as i32 as i64);
+        self.derived.insert(sum, (root, off));
         sum
     }
 
@@ -1542,8 +2083,8 @@ impl<'a> Emitter<'a> {
         if let Some(&k) = self.consts.get(&base) {
             let addr = k.wrapping_add(off);
             if DATA_SRAM.contains(&addr) && DATA_SRAM.contains(&(addr + size as u32 - 1)) {
-                let sram = self.data_sram(b);
-                return (sram, addr as i32);
+                let start = Region::Sram.inside().start;
+                return (self.sram(b), addr.wrapping_sub(start) as i32);
             }
         }
         if self.insns[i].reach == Reach::Exact {
@@ -1561,6 +2102,13 @@ impl<'a> Emitter<'a> {
             && (n.writable || !store)
         {
             return (n.host, at);
+        }
+
+        if let Reach::Region(region) = self.insns[i].reach {
+            let host = self.region_host(b, i, region, root);
+            let writable = true;
+            self.st.near.insert(root, Near { host, writable });
+            return (host, at);
         }
 
         let writable = store || self.stores_later(i, base);
@@ -1583,6 +2131,54 @@ impl<'a> Emitter<'a> {
         (host, at)
     }
 
+    /// The host address of `root`, which was in `region` when recorded. If it
+    /// is not now, by the page table, for loads and stores alike.
+    fn region_host(
+        &mut self,
+        b: &mut FunctionBuilder,
+        i: usize,
+        region: Region,
+        root: Value,
+    ) -> Value {
+        let t = trusted();
+        let inside = b.create_block();
+        let outside = b.create_block();
+        b.set_cold_block(outside);
+        let on = b.create_block();
+        let host = b.append_block_param(on, self.ptr);
+        let range = region.inside();
+        let from = b.ins().iadd_imm_s(root, -(range.start as i64));
+        let is = b
+            .ins()
+            .icmp_imm_u(IntCC::UnsignedLessThan, from, range.len() as i64);
+        b.ins().brif(is, inside, &[], outside, &[]);
+
+        b.switch_to_block(outside);
+        let entry = self.page_entry(b, CTX_NEAR_WRITE, root);
+        let bad = b.ins().icmp_imm_u(IntCC::Equal, entry, 0);
+        self.exit_if(b, bad, |e, b| e.exit_before(b, i, LEAVE_SLOW));
+        let wide = b.ins().uextend(self.ptr, root);
+        let elsewhere = b.ins().iadd(entry, wide);
+        b.ins().jump(on, &[elsewhere.into()]);
+
+        b.switch_to_block(inside);
+        let start = b.ins().load(
+            types::I64,
+            t,
+            self.cpu,
+            match region {
+                Region::Sram => CTX_SRAM,
+                Region::Psram => CTX_PSRAM,
+            },
+        );
+        let wide = b.ins().uextend(self.ptr, from);
+        let there = b.ins().iadd(start, wide);
+        b.ins().jump(on, &[there.into()]);
+
+        b.switch_to_block(on);
+        host
+    }
+
     /// Whether the base register of a load is soon stored through too, as
     /// the trace went.
     fn stores_later(&self, i: usize, base: Value) -> bool {
@@ -1593,7 +2189,7 @@ impl<'a> Emitter<'a> {
         debug_assert!(self.st.regs[self.slot(r)] == Some(base));
         for insn in &self.insns[i + 1..] {
             match insn.op {
-                Op::Store(_, s, ..) if s == r => return insn.reach == Reach::Near,
+                Op::Store(_, s, ..) if s == r => return insn.reach != Reach::Exact,
                 Op::Call(..) | Op::CallReg(..) | Op::Retw => return false,
                 Op::Load(d, ..) if d == r => return false,
                 _ => {}
@@ -1602,18 +2198,19 @@ impl<'a> Emitter<'a> {
         false
     }
 
-    fn data_sram(&mut self, b: &mut FunctionBuilder) -> Value {
-        if let Some(v) = self.data_sram {
+    /// The host address where [`Region::Sram`]'s inside starts.
+    fn sram(&mut self, b: &mut FunctionBuilder) -> Value {
+        if let Some(v) = self.sram {
             return v;
         }
-        let v = b.ins().load(types::I64, trusted(), self.ctx, CTX_DATA_SRAM);
-        self.data_sram = Some(v);
+        let v = b.ins().load(types::I64, trusted(), self.cpu, CTX_SRAM);
+        self.sram = Some(v);
         v
     }
 
     /// `addr`'s entry in a page table of the context's.
     fn page_entry(&self, b: &mut FunctionBuilder, table: i32, addr: Value) -> Value {
-        let table = b.ins().load(self.ptr, trusted(), self.ctx, table);
+        let table = b.ins().load(self.ptr, trusted(), self.cpu, table);
         let page = b.ins().ushr_imm_u(addr, 12);
         let page = b.ins().uextend(self.ptr, page);
         let off = b.ins().ishl_imm_u(page, 3);
@@ -1642,7 +2239,7 @@ impl<'a> Emitter<'a> {
             return host;
         }
 
-        let lines = b.ins().load(self.ptr, trusted(), self.ctx, CTX_CODE_LINES);
+        let lines = b.ins().load(self.ptr, trusted(), self.cpu, CTX_CODE_LINES);
         let mut code = None;
         for at in [0, size as i64 - 1] {
             let p = b.ins().iadd_imm_s(host, at);
@@ -1703,7 +2300,7 @@ impl<'a> Emitter<'a> {
     /// if [`helpers::step`] says the machine still can. `writes`: all it may
     /// have written of the registers, if known.
     fn helper(&mut self, b: &mut FunctionBuilder, i: usize, writes: Option<Option<u8>>) {
-        self.flush(b);
+        self.flush_all(b);
         let insn = &self.insns[i];
         let rest = &self.insns[i + 1..];
         let ends = rest[..rest.len().saturating_sub(1)]
@@ -1715,12 +2312,13 @@ impl<'a> Emitter<'a> {
             len: insn.len,
             lend_lo: ends.clone().min().unwrap_or(1),
             lend_hi: ends.max().unwrap_or(0),
+            need: 0,
         }));
         let cont = b
             .ins()
             .iconst(self.ptr, cont as *const helpers::Cont as i64);
         let ccount = self.ccount(b, i);
-        let args = [self.ctx, self.cpu, ccount, cont];
+        let args = [self.cpu, ccount, cont];
 
         if rest.is_empty() {
             let f = b
@@ -1750,9 +2348,9 @@ impl<'a> Emitter<'a> {
             }
             None => self.st.regs = [None; 64],
         }
-        let limit = b.ins().load(types::I32, t, self.ctx, CTX_REAL_LIMIT);
+        let limit = b.ins().load(types::I32, t, self.cpu, CTX_REAL_LIMIT);
         self.left0 = b.ins().isub(limit, self.ccount0);
-        let dist = b.ins().load(types::I32, t, self.ctx, CTX_DIST);
+        let dist = b.ins().load(types::I32, t, self.cpu, CTX_DIST);
         self.st.dist = if self.st.w == 0 {
             dist
         } else {
@@ -1760,6 +2358,7 @@ impl<'a> Emitter<'a> {
         };
         self.st.reach = i32::MIN;
         self.st.vectored = false;
+        self.st.checked = false;
         self.st.ws = None;
         self.st.live = window_bit(self.st.w);
         self.st.ws_had = self.st.live;
@@ -1770,6 +2369,76 @@ impl<'a> Emitter<'a> {
         self.st.lend = None;
         self.st.lbeg = None;
         self.ps_values.clear();
+    }
+
+    /// Instruction `i`, a [`direct`](Self::direct) device access.
+    fn device(&mut self, b: &mut FunctionBuilder, i: usize) {
+        let insn = &self.insns[i];
+        let cont = Box::leak(Box::new(helpers::Cont {
+            pc: insn.pc,
+            raw: insn.raw,
+            len: insn.len,
+            lend_lo: 1,
+            lend_hi: 0,
+            need: (self.next_check(i) - i) as u32,
+        }));
+        let (base, off) = match insn.op {
+            Op::Load(_, base, off, ..) | Op::Store(_, base, off, _) => (base, off),
+            _ => unreachable!("only loads and stores are direct"),
+        };
+        let base = self.get(b, base);
+        let addr = self.plus(b, base, off as i32);
+        let ccount = self.ccount(b, i);
+        let cont = cont as *const helpers::Cont as i64;
+        let cont = b.ins().iconst(self.ptr, cont);
+        let (to, r) = match insn.op {
+            Op::Store(v, ..) => {
+                let v = self.get(b, v);
+                let f = helpers::store as *const () as i64;
+                let f = b.ins().iconst(self.ptr, f);
+                let args = [self.cpu, ccount, addr, cont, v];
+                let call = b.ins().call_indirect(self.sigs.store, f, &args);
+                (None, b.inst_results(call)[0])
+            }
+            Op::Load(d, ..) => {
+                let f = helpers::load as *const () as i64;
+                let f = b.ins().iconst(self.ptr, f);
+                let args = [self.cpu, ccount, addr, cont];
+                let call = b.ins().call_indirect(self.sigs.load, f, &args);
+                (Some(d), b.inst_results(call)[0])
+            }
+            _ => unreachable!("only loads and stores are direct"),
+        };
+        let how = b.ins().ushr_imm_u(r, 32);
+        let v = b.ins().ireduce(types::I32, r);
+
+        let side = b.create_block();
+        let on = b.create_block();
+        b.set_cold_block(side);
+        b.ins().brif(how, side, &[], on, &[]);
+
+        b.switch_to_block(side);
+        let refused = helpers::ACCESS_REFUSED as i64;
+        let refused = b.ins().icmp_imm_u(IntCC::Equal, how, refused);
+        self.exit_if(b, refused, |e, b| e.exit_before(b, i, LEAVE_SLOW));
+        self.apart(|e| {
+            if let Some(d) = to {
+                e.set(b, d, v);
+            }
+            let leave = helpers::ACCESS_LEAVE as i64;
+            let leave = b.ins().icmp_imm_u(IntCC::Equal, how, leave);
+            e.exit_if(b, leave, |e, b| {
+                e.flush_all(b);
+                let r = b.ins().iconst(types::I64, LEAVE_HELPER as i64);
+                b.ins().return_(&[r]);
+            });
+            e.exit_unless_masked(b, on, |e, b| e.exit_for_irq(b, i));
+        });
+
+        b.switch_to_block(on);
+        if let Some(d) = to {
+            self.set(b, d, v);
+        }
     }
 
     /// The interpreter asked for an interrupt check after instruction `i`.
@@ -1795,19 +2464,29 @@ impl<'a> Emitter<'a> {
         b.ins().brif(some, side, &[], on, &[]);
 
         b.switch_to_block(side);
-        self.apart(|e| {
-            let ps = e.ps(b);
-            let f = b.ins().iconst(e.ptr, helpers::irq_due as *const () as i64);
-            let call = b.ins().call_indirect(e.sigs.irq_due, f, &[e.cpu, ps]);
-            let due = b.inst_results(call)[0];
-            let out = b.create_block();
-            b.set_cold_block(out);
-            b.ins().brif(due, out, &[], on, &[]);
-
-            b.switch_to_block(out);
-            exit(e, b);
-        });
+        self.apart(|e| e.exit_unless_masked(b, on, exit));
         b.switch_to_block(on);
+    }
+
+    /// With an enabled interrupt pending, take `exit` if PS does not mask it,
+    /// and go to `on` if it does.
+    fn exit_unless_masked(
+        &mut self,
+        b: &mut FunctionBuilder,
+        on: Block,
+        exit: impl FnOnce(&mut Self, &mut FunctionBuilder),
+    ) {
+        let ps = self.ps(b);
+        let f = helpers::irq_due as *const () as i64;
+        let f = b.ins().iconst(self.ptr, f);
+        let call = b.ins().call_indirect(self.sigs.irq_due, f, &[self.cpu, ps]);
+        let due = b.inst_results(call)[0];
+        let out = b.create_block();
+        b.set_cold_block(out);
+        b.ins().brif(due, out, &[], on, &[]);
+
+        b.switch_to_block(out);
+        exit(self, b);
     }
 
     fn exit_for_irq(&mut self, b: &mut FunctionBuilder, i: usize) {
@@ -1817,6 +2496,42 @@ impl<'a> Emitter<'a> {
     }
 
     // ===== Instructions =====
+
+    /// What `c` comes to, if that is known when compiling.
+    fn known(&self, c: Cond) -> Option<bool> {
+        let k = |r: u8| self.consts.get(&self.st.regs[self.slot(r)]?).copied();
+        Some(match c {
+            Cond::Zero(a, test) => {
+                let v = k(a)? as i32;
+                match test {
+                    Test::Eqz => v == 0,
+                    Test::Nez => v != 0,
+                    Test::Ltz => v < 0,
+                    Test::Gez => v >= 0,
+                }
+            }
+            Cond::Imm(a, m, c) => {
+                let v = k(a)? as i32;
+                [v == c, v != c, v < c, v >= c][m as usize]
+            }
+            Cond::ImmU(a, below, c) => (k(a)? < c) == below,
+            Cond::Regs(r, s, t) => {
+                let (s, t) = (k(s)?, k(t)?);
+                let holds = match r & 7 {
+                    0 => s & t == 0,
+                    1 => s == t,
+                    2 => (s as i32) < t as i32,
+                    3 => s < t,
+                    4 => !s & t == 0,
+                    5 => s >> (t & 31) & 1 == 0,
+                    _ => return None,
+                };
+                holds == (r < 8)
+            }
+            Cond::Bit(a, bit, set) => (k(a)? >> bit & 1 != 0) == set,
+            Cond::Bool(..) => return None,
+        })
+    }
 
     fn cond(&mut self, b: &mut FunctionBuilder, c: Cond) -> Value {
         match c {
@@ -2053,6 +2768,7 @@ impl<'a> Emitter<'a> {
     }
 
     fn insn(&mut self, b: &mut FunctionBuilder, i: usize) {
+        self.at = i;
         let insn = self.insns[i];
         let last = i + 1 == self.insns.len();
         let entry = matches!(insn.op, Op::Entry(..));
@@ -2066,6 +2782,7 @@ impl<'a> Emitter<'a> {
             _ => insn.need,
         };
         self.check_window(b, i, need as i32, entry);
+        self.check_unchecked(b, i);
 
         match insn.op {
             Op::Nop => {}
@@ -2172,6 +2889,7 @@ impl<'a> Emitter<'a> {
                 let v = b.ins().select(c, x, old);
                 self.set(b, d, v);
             }
+            _ if self.direct(i) => self.device(b, i),
             Op::Load(d, ..) if insn.reach == Reach::Device => self.helper(b, i, Some(Some(d))),
             Op::Store(..) if insn.reach == Reach::Device => self.helper(b, i, Some(None)),
             Op::S32c1i(d, ..) if insn.reach == Reach::Device => {
@@ -2199,7 +2917,7 @@ impl<'a> Emitter<'a> {
                 let old = self.ps(b);
                 self.set(b, d, old);
                 self.st.ps.intlevel = Some(level & 0xF);
-                self.st.ps.dirty = true;
+                self.st.ps.dirty |= PsState::ALL;
                 self.irq_check(b, i);
             }
             Op::Wsr(s, SrTarget::Field(off, bits)) => {
@@ -2235,6 +2953,14 @@ impl<'a> Emitter<'a> {
 
             // ----- Transfers -----
             Op::Branch(c, _) => {
+                let known = self.known(c);
+                if last && let Some(taken) = known {
+                    self.exit_link(b, i, taken);
+                    return;
+                }
+                if known == Some(insn.into.is_some()) {
+                    return;
+                }
                 let taken = self.cond(b, c);
                 if last {
                     let side = b.create_block();
@@ -2306,7 +3032,7 @@ impl<'a> Emitter<'a> {
             self.end_loop(b, i, lbeg);
             return;
         }
-        if last && !insn.op.ends_block() && !self.calls_out(i) {
+        if last && !insn.op.ends_block() && !self.insns[i].calls_out() {
             self.exit_link(b, i, false);
         }
     }
@@ -2332,7 +3058,7 @@ impl<'a> Emitter<'a> {
             let left = b.ins().iadd_imm_s(count, -1);
             b.ins().store(t, left, e.cpu, OFF_LCOUNT);
             let past = b.ins().iadd_imm_s(e.ccount0, -1);
-            b.ins().store(t, past, e.ctx, CTX_LIMIT);
+            b.ins().store(t, past, e.cpu, CTX_LIMIT);
         };
         if insn.into.is_some() {
             let runs = b.ins().icmp_imm_u(IntCC::Equal, skips, 0);
@@ -2410,14 +3136,38 @@ impl<'a> Emitter<'a> {
         );
         self.exit_if(b, unchecked, |e, b| e.exit_before(b, i, LEAVE_SLOW));
 
-        self.flush(b);
         self.st.w += n;
-        let ws = self.windowstart(b);
-        let wb = self.window(b, self.st.w);
-        let ahead = distance_ahead(b, ws, wb);
-        self.st.dist = b.ins().iadd_imm_s(ahead, self.st.w as i64);
+        self.flush_all(b);
+        let regs = self.regs(b);
+        let f = window::rotated as *const () as i64;
+        let f = b.ins().iconst(self.ptr, f);
+        let call = b
+            .ins()
+            .call_indirect(self.sigs.rotated, f, &[self.cpu, regs]);
+        let dist = b.inst_results(call)[0];
+        self.new_distance(b, dist, |e, b| e.exit_before(b, i + 1, 0));
+
+        // [`window::rotated`] knows of no other distance.
+        self.st.vectored = true;
+        self.st.checked = true;
+    }
+
+    /// Take `dist` for how far the next live window is, unless it is
+    /// [`window::NOWHERE`]: then `exit`.
+    fn new_distance(
+        &mut self,
+        b: &mut FunctionBuilder,
+        dist: Value,
+        exit: impl FnOnce(&mut Self, &mut FunctionBuilder),
+    ) {
+        let nowhere = b
+            .ins()
+            .icmp_imm_s(IntCC::Equal, dist, window::NOWHERE as i64);
+        self.exit_if(b, nowhere, exit);
+        self.st.dist = b.ins().iadd_imm_s(dist, self.st.w as i64);
         self.st.reach = i32::MIN;
         self.st.vectored = false;
+        self.st.checked = false;
     }
 
     /// Look afresh how far the next live window is, after a change to PS.
@@ -2427,20 +3177,14 @@ impl<'a> Emitter<'a> {
         b: &mut FunctionBuilder,
         exit: impl FnOnce(&mut Self, &mut FunctionBuilder),
     ) {
-        self.flush(b);
+        self.flush_all(b);
         let f = b
             .ins()
             .iconst(self.ptr, window::distance as *const () as i64);
-        let args = [self.ctx, self.cpu];
+        let args = [self.cpu];
         let call = b.ins().call_indirect(self.sigs.distance, f, &args);
         let dist = b.inst_results(call)[0];
-        let nowhere = b
-            .ins()
-            .icmp_imm_s(IntCC::Equal, dist, window::NOWHERE as i64);
-        self.exit_if(b, nowhere, exit);
-        self.st.dist = b.ins().iadd_imm_s(dist, self.st.w as i64);
-        self.st.reach = i32::MIN;
-        self.st.vectored = false;
+        self.new_distance(b, dist, exit);
         self.st.live |= window_bit(self.st.w);
     }
 
@@ -2450,7 +3194,7 @@ impl<'a> Emitter<'a> {
         let ps = b.ins().band_imm_u(ps, !ps::EXCM as i64);
         self.st.ps = PsState {
             base: Some(ps),
-            dirty: true,
+            dirty: PsState::ALL,
             ..PsState::default()
         };
         let pc = b.ins().load(types::I32, trusted(), self.cpu, OFF_EPC1);
@@ -2489,7 +3233,7 @@ impl<'a> Emitter<'a> {
                 OFF_PS => self.ps(b),
                 off => {
                     if matches!(off, OFF_SAR | OFF_WINDOWBASE | OFF_WINDOWSTART) {
-                        self.flush(b);
+                        self.flush_all(b);
                     }
                     b.ins().load(types::I32, trusted(), self.cpu, off)
                 }
@@ -2505,7 +3249,7 @@ impl<'a> Emitter<'a> {
         if self.insns[i].size == 1 {
             self.st.ps = PsState {
                 base: Some(new),
-                dirty: true,
+                dirty: PsState::ALL,
                 ..PsState::default()
             };
             self.st.callinc = None;
@@ -2522,7 +3266,7 @@ impl<'a> Emitter<'a> {
             self.exit_if(b, changed, |e, b| {
                 e.st.ps = PsState {
                     base: Some(new),
-                    dirty: true,
+                    dirty: PsState::ALL,
                     ..PsState::default()
                 };
                 e.exit_for_irq(b, i);
@@ -2531,7 +3275,7 @@ impl<'a> Emitter<'a> {
         }
         self.st.ps = PsState {
             base: Some(new),
-            dirty: true,
+            dirty: PsState::ALL,
             ..PsState::default()
         };
         self.st.callinc = None;
@@ -2542,6 +3286,19 @@ impl<'a> Emitter<'a> {
     /// recorded.
     fn guard_callinc(&mut self, b: &mut FunctionBuilder, i: usize) {
         let size = self.insns[i].size;
+        let known = self.st.ps;
+        if matches!(self.insns[i].op, Op::Entry(..)) && known.base.is_none() && known.dirty == 0 {
+            // Where windows are not checked it leaves in any case. A call
+            // stored this byte alone just before.
+            let field = b.ins().load(types::I8, trusted(), self.cpu, OFF_PS_CALLINC);
+            let other = b
+                .ins()
+                .icmp_imm_u(IntCC::NotEqual, field, callinc_byte(size));
+            self.exit_if(b, other, |e, b| e.exit_before(b, i, LEAVE_SLOW));
+            self.st.callinc = Some(size);
+            return;
+        }
+
         let ps = self.ps(b);
         let field = b.ins().band_imm_u(ps, 3 << ps::CALLINC_SHIFT);
         let other = b
@@ -2559,7 +3316,7 @@ impl<'a> Emitter<'a> {
         let sp = self.get(b, s);
         let sp = self.plus(b, sp, -(frame as i32));
         self.st.ps.owb = Some(self.st.w);
-        self.st.ps.dirty = true;
+        self.st.ps.dirty |= PsState::OWB;
         self.st.w += n;
         self.set(b, s & 3, sp);
 
@@ -2567,11 +3324,9 @@ impl<'a> Emitter<'a> {
         self.st.live |= bit;
         self.st.ws_set |= bit;
         self.st.ws_clear &= !bit;
-        let at = self.window(b, self.st.w);
-        let at = b.ins().uextend(self.ptr, at);
-        let at = b.ins().iadd(self.cpu, at);
         let size = b.ins().iconst(types::I8, n as i64);
-        b.ins().store(trusted(), size, at, OFF_WINDOW_CALLSIZE);
+        let off = CALLSIZE as i32 + self.st.w * ROW as i32;
+        b.ins().store(trusted(), size, self.regs, off);
     }
 
     /// RETW. With a0 the link the trace's own call left, everything is
@@ -2588,19 +3343,46 @@ impl<'a> Emitter<'a> {
         let want = ((insn.size as u32) << 30) | (into & 0x3FFF_FFFF);
         if self.consts.get(&a0) != Some(&want) {
             let other = b.ins().icmp_imm_u(IntCC::NotEqual, a0, want as i64);
-            self.exit_if(b, other, |e, b| e.exit_retw(b, i));
+            self.exit_if(b, other, |e, b| e.return_elsewhere(b, i, a0));
+        }
+        self.unwind(b, i);
+    }
+
+    /// RETW at `i` to a caller other than the one recorded, by the same call
+    /// size if possible: all but where to is then known.
+    fn return_elsewhere(&mut self, b: &mut FunctionBuilder, i: usize, a0: Value) {
+        let insn = self.insns[i];
+        let size = b.ins().ushr_imm_u(a0, 30);
+        let other = b.ins().icmp_imm_u(IntCC::NotEqual, size, insn.size as i64);
+        self.exit_if(b, other, |e, b| e.exit_retw(b, i));
+        self.unwind(b, i);
+        let pc = b.ins().band_imm_u(a0, 0x3FFF_FFFF);
+        let pc = b.ins().bor_imm_u(pc, (insn.fall() & 0xC000_0000) as i64);
+        self.exit_dynamic(b, i, pc);
+    }
+
+    /// Return to the caller's window, for the RETW at `i`: it must be live
+    /// with none between, or the stub sees to it.
+    fn unwind(&mut self, b: &mut FunctionBuilder, i: usize) {
+        if !self.st.checked {
+            // Returning turns the ring only where windows are checked.
+            let unchecked = b.ins().icmp_imm_s(
+                IntCC::SignedGreaterThan,
+                self.st.dist,
+                2 * window::FARTHEST as i64 + 1,
+            );
+            self.exit_if(b, unchecked, |e, b| e.exit_retw(b, i));
+            self.st.checked = true;
         }
 
         let from = self.st.w;
-        let to = from - insn.size as i32;
+        let to = from - self.insns[i].size as i32;
         let bit = window_bit(to);
         if self.st.live & bit == 0 {
             let between = (to..from).map(window_bit).fold(0, |m, bit| m | bit);
             let ws = self.windowstart(b);
-            let ws2 = b.ins().ishl_imm_u(ws, 16);
-            let ws2 = b.ins().bor(ws, ws2);
-            let wb0 = self.wb0(b);
-            let around = b.ins().ushr(ws2, wb0);
+            let wb0 = self.window(b, 0);
+            let around = windows_from(b, ws, wb0);
             // One returned from in the trace is not live, if the returns have
             // come right round to it.
             let around = b
@@ -2641,7 +3423,7 @@ impl<'a> Emitter<'a> {
                 self.ps_values.insert(new);
                 self.st.ps = PsState {
                     base: Some(new),
-                    dirty: true,
+                    dirty: PsState::ALL,
                     ..PsState::default()
                 };
                 self.st.callinc = Some(0);
@@ -2679,6 +3461,7 @@ impl<'a> Emitter<'a> {
         let hit = b.ins().icmp(IntCC::Equal, old, expect);
         let write = b.create_block();
         let miss = b.create_block();
+        b.set_cold_block(miss);
         let join = b.create_block();
         b.ins().brif(hit, write, &[], miss, &[]);
 

@@ -3,6 +3,7 @@
 //! `#[repr(C)]` keeps field offsets fixed for generated code. Execution lives
 //! elsewhere; this module only holds state, reset and register-window access.
 
+use crate::regfile::RegFile;
 use crate::target;
 
 // ===== Special register numbers (RSR/WSR/XSR) =====
@@ -102,6 +103,8 @@ pub mod ps {
     pub const OWB_SHIFT: u32 = 8;
     pub const CALLINC_SHIFT: u32 = 16;
     pub const WOE: u32 = 1 << 18;
+    /// The reserved bits in the bytes that hold OWB, CALLINC and WOE.
+    pub const RESERVED: u32 = 0x00F8_F000;
 
     pub fn intlevel(ps: u32) -> u32 {
         ps & INTLEVEL_MASK
@@ -145,7 +148,7 @@ pub const PRID_APP: u32 = 0xABAB;
 pub struct Cpu {
     // ----- Hot: touched by nearly every instruction -----
     /// Physical address registers; a0..a15 are a window into them.
-    pub ar: [u32; 64],
+    pub ar: RegFile,
     pub pc: u32,
     pub ccount: u32,
     /// Nearest CCOMPARE (or peripheral event) in CCOUNT terms.
@@ -168,9 +171,12 @@ pub struct Cpu {
     /// INTERRUPT: pending lines. Peripherals set and clear external lines
     /// here directly, as on flexe.
     pub interrupt: u32,
+    pub windowstart: u32,
+    pub prid: u32,
+    /// The JIT's, while a chain of traces runs.
+    pub(crate) chain: crate::jit::Ctx,
     /// Boolean registers b0..b15.
     pub br: u32,
-    pub windowstart: u32,
     pub running: bool,
     /// Halted by WAITI.
     pub halted: bool,
@@ -228,7 +234,6 @@ pub struct Cpu {
     pub dbreakc: [u32; 2],
     pub configid0: u32,
     pub configid1: u32,
-    pub prid: u32,
     pub cpenable: u32,
     pub core_id: u32,
 
@@ -249,9 +254,6 @@ pub struct Cpu {
     pub fr: [u32; 16],
 
     // ----- Emulator bookkeeping -----
-    /// Call size (1 = CALL4, 2 = CALL8, 3 = CALL12) of the window occupying
-    /// each slot, recorded at ENTRY.
-    pub window_callsize: [u8; 16],
     /// Raise window overflow/underflow into the guest's own vectors once
     /// they are installed (flexe's default). Until then, and always when
     /// false, spills and fills are synthesized.
@@ -307,8 +309,10 @@ impl Default for SpillState {
 impl Cpu {
     /// State after reset (flexe `xtensa_cpu_reset_for_target`), as PRO_CPU.
     pub fn new() -> Cpu {
+        let mut ar = RegFile::new();
+        ar.set_callsizes(&[2; 16]);
         Cpu {
-            ar: [0; 64],
+            ar,
             pc: target::RESET_VECTOR,
             ccount: 0,
             next_timer_event: u32::MAX,
@@ -323,6 +327,7 @@ impl Cpu {
             lcount: 0,
             intenable: 0,
             interrupt: 0,
+            chain: Default::default(),
             br: 0,
             windowstart: 1,
             running: true,
@@ -377,7 +382,6 @@ impl Cpu {
             f64s: 0,
             fr: [0; 16],
             // Default every slot to CALL8, the near-universal call size.
-            window_callsize: [2; 16],
             real_window_vectors: true,
             breakpoints: Vec::new(),
             breakpoint_hit: false,

@@ -62,10 +62,10 @@ struct Saved {
 impl Saved {
     fn take(cpu: &Cpu) -> Saved {
         Saved {
-            ar: cpu.ar,
+            ar: cpu.ar.all(),
             mr: cpu.mr,
             fr: cpu.fr,
-            window_callsize: cpu.window_callsize,
+            window_callsize: cpu.ar.callsizes(),
             spill: cpu.spill.clone(),
             pc: cpu.pc,
             prev_pc: cpu.prev_pc,
@@ -98,10 +98,10 @@ impl Saved {
     /// Put the state back. A completed call stands for event delivery,
     /// which wakes WAITI, so it leaves the core unhalted.
     fn restore(self, cpu: &mut Cpu, completed: bool) {
-        cpu.ar = self.ar;
+        cpu.ar.set_all(&self.ar);
         cpu.mr = self.mr;
         cpu.fr = self.fr;
-        cpu.window_callsize = self.window_callsize;
+        cpu.ar.set_callsizes(&self.window_callsize);
         cpu.spill = self.spill;
         cpu.pc = self.pc;
         cpu.prev_pc = self.prev_pc;
@@ -157,8 +157,8 @@ impl RomStubs {
         self.guest_call_depth += 1;
         let saved = Saved::take(cpu);
 
-        cpu.ar = [0; 64];
-        cpu.window_callsize = [0; 16];
+        cpu.ar.set_all(&[0; 64]);
+        cpu.ar.set_callsizes(&[0; 16]);
         *cpu.spill = SpillState::default();
         cpu.windowbase = 0;
         cpu.windowstart = 1;

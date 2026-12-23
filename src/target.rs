@@ -144,6 +144,10 @@ pub const MEMORY_REGIONS: [MemRegion; 10] = [
 /// and not executable.
 pub const DATA_SRAM: std::ops::Range<u32> = 0x3FFA_0000..0x4000_0000;
 
+/// The external RAM on the data bus (`psram` above): not executable, and
+/// remapped only if the guest asks the ROM to.
+pub const DATA_PSRAM: std::ops::Range<u32> = 0x3F80_0000..0x3FC0_0000;
+
 /// RTC slow memory, which the ULP runs from.
 pub const RTC_SLOW_START: u32 = 0x5000_0000;
 

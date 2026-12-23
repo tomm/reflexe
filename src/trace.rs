@@ -184,7 +184,7 @@ impl HookState {
     /// The state of `cpu`, in the same form.
     pub fn of(cpu: &crate::cpu::Cpu) -> HookState {
         let mut w = Vec::with_capacity(HOOK_STATE_WORDS);
-        w.extend_from_slice(&cpu.ar);
+        w.extend_from_slice(&cpu.ar.all());
         w.extend_from_slice(&[
             cpu.pc,
             cpu.ccount,
@@ -242,9 +242,7 @@ impl HookState {
         let mut w = self.words.iter().copied();
         let mut next = || w.next().unwrap();
 
-        for r in &mut cpu.ar {
-            *r = next();
-        }
+        cpu.ar.set_all(&std::array::from_fn(|_| next()));
         cpu.pc = next();
         cpu.ccount = next();
         cpu.windowbase = next();

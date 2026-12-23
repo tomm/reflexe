@@ -12,7 +12,16 @@
 //! Guest writes to translated code (by any path) invalidate it before it can
 //! run again, so the JIT is as coherent as the interpreter's fetch.
 //!
-//! Traces chain: an exit, once linked, goes straight on to the trace there.
+//! Traces chain: an exit, once linked, goes straight on to the trace there,
+//! and hooks and window faults run from within the chain. The registers of
+//! the current window are at a pointer that passes from trace to trace: the
+//! register file is a ring that turns only to spill or fill ([`window`],
+//! [`crate::regfile`]).
+//!
+//! An event stops a chain wherever it is. A trace that events stop often gets
+//! a second version, which looks at the time before every instruction: it runs
+//! up to the event, and a chain goes on in it from where the last one stopped
+//! ([`emit::Compiler::compile_steps`]).
 
 mod decode;
 mod emit;
@@ -26,20 +35,23 @@ mod worker;
 #[cfg(test)]
 mod tests;
 
+use std::sync::Arc;
+
 use crate::bus::{Bus, Observed};
 use crate::cpu::{Cpu, ps};
 use crate::hash::FastMap;
 use crate::interp::{self, Accel, PcHook};
-use crate::mem::Reach;
 use decode::{Insn, Op, Trace};
+pub(crate) use emit::Ctx;
 use emit::{
-    CHECKPOINT, Ctx, DYN_ENTRIES, DYN_WAYS, DynEntry, Enter, LEAVE_HELPER, LEAVE_MASK, LEAVE_SLOW,
-    Link, TraceFn, UNCHECKED, dyn_set,
+    CHECKPOINT, DYN_ENTRIES, DYN_WAYS, DynEntry, Enter, LEAVE_HELPER, LEAVE_MASK, LEAVE_SLOW, Link,
+    Site, TraceFn, UNCHECKED, dyn_set, set_limits,
 };
+use memory::Low;
 use worker::Translator;
 
 /// Executions of a PC before it is translated.
-const DEFAULT_THRESHOLD: u32 = 300;
+const DEFAULT_THRESHOLD: u32 = 150;
 
 /// How the JIT compiles.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -201,6 +213,8 @@ struct Compiled {
     /// Its second checkpoint, where a trace may start too ([`Jit::resume`]);
     /// NO_PC if it has none.
     checkpoint: u32,
+    /// The instructions there must be time for ([`emit::first_check`]).
+    first_check: usize,
     /// The PC after each instruction but the last where a zero-overhead loop
     /// ending there would loop back ([`Insn::loop_end`]; `NO_END` after a
     /// transfer).
@@ -211,7 +225,20 @@ struct Compiled {
     lend_hi: u32,
     /// Links that lead here, to unlink when the trace goes.
     incoming: Vec<*mut Link>,
+    /// What it was compiled from, and with.
+    trace: Arc<Trace>,
+    links: *mut Link,
+    /// Where it is before each of its instructions.
+    sites: *mut Site,
+    /// Its stepping version ([`emit::Compiler::compile_steps`]).
+    steps: Option<TraceFn>,
+    /// How often an event stopped it, until its stepping version is asked
+    /// for.
+    stops: u32,
 }
+
+/// A trace that events stopped this often gets a stepping version.
+const STOPS: u32 = 32;
 
 /// No instruction is there.
 const NO_PC: u32 = u32::MAX;
@@ -220,16 +247,17 @@ const NO_PC: u32 = u32::MAX;
 const NO_END: u32 = u32::MAX;
 
 impl Compiled {
-    fn new(key: u32, insns: &[Insn]) -> Compiled {
+    fn new(key: u32, trace: Trace, links: *mut Link, sites: *mut Site) -> Compiled {
+        let insns = &trace.insns[..];
         let inner = &insns[..insns.len() - 1];
         let ends = inner.iter().filter_map(Insn::loop_end);
         Compiled {
             f: None,
             key,
             len: insns.len(),
-            native_start: !matches!(insns[0].op, Op::Helper(_) | Op::LoadLit(..))
-                && insns[0].reach != Reach::Device,
+            native_start: !insns[0].calls_out(),
             checkpoint: insns.get(CHECKPOINT).map_or(NO_PC, |i| i.pc),
+            first_check: emit::first_check(&trace),
             lend_lo: ends.clone().min().unwrap_or(1),
             lend_hi: ends.max().unwrap_or(0),
             ends: inner
@@ -237,17 +265,23 @@ impl Compiled {
                 .map(|i| i.loop_end().unwrap_or(NO_END))
                 .collect(),
             incoming: Vec::new(),
+            links,
+            sites,
+            steps: None,
+            stops: 0,
+            trace: Arc::new(trace),
         }
     }
 
-    /// Instructions up to and including the one ending at a zero-overhead
-    /// loop's LEND, if that is before the trace's last.
+    /// Instructions from the one at `at` up to and including the one ending
+    /// at a zero-overhead loop's LEND, if that is before the trace's last.
     #[inline(always)]
-    fn loop_cut(&self, lend: u32) -> Option<usize> {
+    fn loop_cut(&self, at: usize, lend: u32) -> Option<usize> {
         if lend < self.lend_lo || lend > self.lend_hi {
             return None;
         }
-        self.ends.iter().position(|&e| e == lend).map(|i| i + 1)
+        let rest = self.ends.get(at..)?;
+        rest.iter().position(|&e| e == lend).map(|i| i + 1)
     }
 }
 
@@ -265,6 +299,10 @@ fn window_distance(cpu: &Cpu, bus: &Bus) -> Option<i32> {
         None => return None,
     }
 
+    // Traces take these bits to be zero where they store the bytes with them.
+    if cpu.ps & ps::RESERVED != 0 {
+        return None;
+    }
     let wb = cpu.windowbase & 15;
     let around = (cpu.windowstart | cpu.windowstart << 16) >> wb;
     if cpu.seed_entry_link || around & 1 == 0 {
@@ -274,10 +312,10 @@ fn window_distance(cpu: &Cpu, bus: &Bus) -> Option<i32> {
 }
 
 /// Count the instructions a chain has retired up to `ccount`.
-fn count_to(ctx: &mut Ctx, cpu: &mut Cpu, ccount: u32) {
-    let n = ccount.wrapping_sub(ctx.counted);
-    ctx.counted = ccount;
-    ctx.ran += n;
+fn count_to(cpu: &mut Cpu, ccount: u32) {
+    let n = ccount.wrapping_sub(cpu.chain.counted);
+    cpu.chain.counted = ccount;
+    cpu.chain.ran += n;
     cpu.cycle_count += n as u64;
 }
 
@@ -411,13 +449,13 @@ pub struct JitStats {
     pub compile_seconds: f64,
 }
 
-/// A chunk of the link arena. Generated code writes to it.
-type LinkChunk = Box<[Link]>;
+/// A chunk of the arena of links and sites. Generated code points into it.
+type LinkChunk = Low<Link>;
 
 pub struct Jit {
     translator: Translator,
     enter: Enter,
-    /// Links, in chunks that never move (generated code holds their
+    /// Links and sites, in chunks that never move (generated code holds their
     /// addresses), and the next free one in the last.
     links: Vec<LinkChunk>,
     links_free: usize,
@@ -464,6 +502,9 @@ pub struct Jit {
     /// was too near for. What follows the event soon runs as a trace again,
     /// as events stop traces at their checkpoints, so some start there.
     resume: u32,
+    /// Where each core's last chain stopped, in a trace whose stepping
+    /// version can go on from there. Null if nowhere such.
+    stopped: [*const Site; 2],
 }
 
 // SAFETY: the raw pointers lead into the JIT's own link arena.
@@ -506,6 +547,7 @@ impl Jit {
             cold: false,
             orbits: Default::default(),
             resume: NO_PC,
+            stopped: [std::ptr::null(); 2],
         })
     }
 
@@ -534,6 +576,7 @@ impl Jit {
             return;
         }
         self.stats.invalidations += 1;
+        self.stopped = [std::ptr::null(); 2];
         for &idx in &dead {
             let trace = &mut self.traces[idx as usize];
             let key = trace.key;
@@ -572,6 +615,7 @@ impl Jit {
     fn flush(&mut self, bus: &mut Bus) {
         self.links.clear();
         self.links_free = 0;
+        self.stopped = [std::ptr::null(); 2];
         self.dyn_links.fill(DynEntry {
             code: self.enter.stubs.unlinked,
             pc: 0,
@@ -642,10 +686,14 @@ impl Jit {
         room: u32,
         key: u32,
     ) -> u32 {
-        let r = record::record(cpu, bus, hooks, room, &self.breakpoints);
+        let checked = window_distance(cpu, bus).is_some_and(|d| d <= window::FARTHEST);
+        let r = record::record(cpu, bus, hooks, room, &self.breakpoints, |pc| {
+            self.by_key.get(&pc).is_some_and(|&idx| idx != NO_TRACE)
+        });
         let mut trace = Trace {
             insns: r.insns,
             loops: !hooks.may_hook(key & !NATIVE),
+            checked,
         };
 
         // Cut short: the path goes on, so try again rather than settle for
@@ -692,13 +740,38 @@ impl Jit {
 
         let idx = self.traces.len() as u32;
         self.note_lines(bus, &trace.insns, &literals, idx);
-        self.traces.push(Compiled::new(key, &trace.insns));
+        let links = self.exit_links(&trace.insns);
+        let sites = self.alloc_links(&emit::sites(&trace.insns, idx));
+        self.traces.push(Compiled::new(key, trace, links, sites));
         self.enlist(key, idx);
-        let links = self.alloc_links(&trace.insns);
-        if let Some(done) = self.translator.submit(idx, trace, links) {
+        self.compile(idx, false);
+        r.ran
+    }
+
+    /// Have trace `idx` compiled, or its stepping version.
+    fn compile(&mut self, idx: u32, steps: bool) {
+        let trace = &self.traces[idx as usize];
+        let request = worker::Request {
+            idx,
+            trace: trace.trace.clone(),
+            links: trace.links as usize,
+            sites: trace.sites as usize,
+            steps,
+        };
+        if let Some(done) = self.translator.submit(request) {
             self.install(done);
         }
-        r.ran
+    }
+
+    /// An event stopped trace `idx`: if that goes on happening, have its
+    /// stepping version made.
+    #[cold]
+    fn note_stop(&mut self, idx: u32) {
+        let trace = &mut self.traces[idx as usize];
+        trace.stops += 1;
+        if trace.stops == STOPS && trace.trace.steps() {
+            self.compile(idx, true);
+        }
     }
 
     /// Make `idx` the trace for `key`, or [`NO_TRACE`].
@@ -738,11 +811,20 @@ impl Jit {
         self.stats.compile_seconds += done.seconds;
         self.stats.blocks_compiled += 1;
         let trace = &mut self.traces[done.idx as usize];
-        trace.f = Some(done.code);
         let key = trace.key;
         if self.by_key.get(&key) != Some(&done.idx) {
             return;
         }
+        if done.steps {
+            trace.steps = Some(done.code);
+            for at in 0..trace.len {
+                // SAFETY: a trace has a site for each instruction, and one
+                // after, which live as long as it does. No chain is running.
+                unsafe { (*trace.sites.add(at)).code = done.code as usize };
+            }
+            return;
+        }
+        trace.f = Some(done.code);
         for link in self.waiting.remove(&key).unwrap_or_default() {
             self.fill_link(link, done.idx, done.code);
         }
@@ -750,30 +832,40 @@ impl Jit {
 
     // ===== Links =====
 
-    /// Empty links for a trace's exits to fixed targets; their address.
-    fn alloc_links(&mut self, insns: &[Insn]) -> usize {
-        let exits = decode::link_exits(insns);
-        let empty = Link {
-            code: self.enter.stubs.unlinked,
-            pc: 0,
-            prev_pc: 0,
-            written: false,
-            never: false,
-            queued: false,
-        };
-        if self.links.is_empty() || self.links_free + exits.len() > LINK_CHUNK {
-            self.links.push(vec![empty; LINK_CHUNK].into_boxed_slice());
+    /// Empty links for a trace's exits to fixed targets.
+    fn exit_links(&mut self, insns: &[Insn]) -> *mut Link {
+        let links: Vec<Link> = decode::link_exits(insns)
+            .iter()
+            .map(|exit| Link {
+                code: self.enter.stubs.unlinked,
+                pc: exit.target,
+                prev_pc: insns[exit.insn].pc,
+                written: exit.taken,
+                never: false,
+                queued: false,
+                at: 0,
+                trace: 0,
+            })
+            .collect();
+        self.alloc_links(&links)
+    }
+
+    /// Put links in the arena, together.
+    fn alloc_links(&mut self, links: &[Link]) -> *mut Link {
+        if self.links.is_empty() || self.links_free + links.len() > LINK_CHUNK {
+            let none = Link::default();
+            self.links.push(Low::new(none, LINK_CHUNK));
             self.links_free = 0;
         }
-        let chunk = self.links.last_mut().expect("a chunk was just made");
-        let mine = &mut chunk[self.links_free..self.links_free + exits.len()];
-        for (link, exit) in mine.iter_mut().zip(&exits) {
-            link.pc = exit.target;
-            link.prev_pc = insns[exit.insn].pc;
-            link.written = exit.taken;
-        }
-        self.links_free += exits.len();
-        mine.as_mut_ptr() as usize
+        let chunk = self.links.last().expect("a chunk was just made");
+        // SAFETY: checked above to be in the chunk, and free.
+        let at = unsafe {
+            let at = chunk.as_mut_ptr().add(self.links_free);
+            at.copy_from_nonoverlapping(links.as_ptr(), links.len());
+            at
+        };
+        self.links_free += links.len();
+        at
     }
 
     /// The key of the trace that would run on arriving at `pc`, or None if a
@@ -797,7 +889,7 @@ impl Jit {
             return;
         }
         let Some(key) = Self::key_at(hooks, link.pc, link.written) else {
-            link.never = true;
+            link.code = self.enter.stubs.hook;
             return;
         };
         match self.by_key.get(&key) {
@@ -824,10 +916,15 @@ impl Jit {
     /// it, else an empty one, else each in turn.
     #[cold]
     fn link_dynamic<H: PcHook>(&mut self, pc: u32, hooks: &H) {
-        let Some(f) = Self::key_at(hooks, pc, true)
-            .and_then(|key| self.by_key.get(&key))
-            .and_then(|&idx| self.traces.get(idx as usize)?.f)
-        else {
+        let code = match Self::key_at(hooks, pc, true) {
+            None => Some(self.enter.stubs.hook),
+            Some(key) => self
+                .by_key
+                .get(&key)
+                .and_then(|&idx| self.traces.get(idx as usize)?.f)
+                .map(|f| f as usize),
+        };
+        let Some(code) = code else {
             return;
         };
         let set = dyn_set(pc);
@@ -840,10 +937,7 @@ impl Jit {
                 self.dyn_evict = (self.dyn_evict + 1) % DYN_WAYS;
                 self.dyn_evict
             });
-        ways[way] = DynEntry {
-            code: f as usize,
-            pc,
-        };
+        ways[way] = DynEntry { code, pc };
         self.stats.linked += 1;
     }
 
@@ -984,6 +1078,39 @@ impl Jit {
         ran
     }
 
+    /// Whether the PC follows the last instruction in line, where no trace
+    /// starts unless a chain stopped there.
+    #[inline(always)]
+    fn straight_on(&self, cpu: &Cpu) -> bool {
+        matches!(cpu.pc.wrapping_sub(cpu.prev_pc), 2 | 3)
+            && !cpu.pc_written
+            && cpu.pc != self.resume
+    }
+
+    /// The interpreter's dispatches from a cold PC straight on, which is cold
+    /// too. Returns the instructions they ran.
+    #[inline(never)]
+    fn run_cold<H: PcHook>(
+        &mut self,
+        cpu: &mut Cpu,
+        bus: &mut Bus,
+        hooks: &mut H,
+        room: u32,
+    ) -> u32 {
+        // A breakpoint's stop would end the batch, which a run cannot.
+        if !cpu.breakpoints.is_empty() {
+            return self.decline(Decline::Cold);
+        }
+
+        let mut ran = 0;
+        while dispatch_on(cpu, bus, hooks, room, &mut ran) && self.straight_on(cpu) {}
+        if self.declines.is_some() {
+            self.stats.declines[Decline::Cold as usize] += ran as u64;
+            self.last_decline = Decline::Cold;
+        }
+        ran
+    }
+
     /// Decline a dispatch, counting why when profiling.
     #[inline(always)]
     fn decline(&mut self, why: Decline) -> u32 {
@@ -1018,12 +1145,14 @@ impl Jit {
             }
         }
 
+        // A trace that an event stopped goes on.
+        let resumed = self.resumed(cpu);
+
         // Traces start where control arrives: the straight line on from a
         // cold PC is cold too.
-        if self.cold {
-            let straight = matches!(cpu.pc.wrapping_sub(cpu.prev_pc), 2 | 3) && !cpu.pc_written;
-            if straight && cpu.pc != self.resume {
-                return self.decline(Decline::Cold);
+        if self.cold && resumed.is_none() {
+            if self.straight_on(cpu) {
+                return self.run_cold(cpu, bus, hooks, room);
             }
             self.cold = false;
         }
@@ -1035,22 +1164,28 @@ impl Jit {
 
         // Most declines are PCs with no trace: find that out first.
         let pc = cpu.pc;
-        let Some(key) = Self::key_at(hooks, pc, cpu.pc_written) else {
-            return self.decline(Decline::Hook);
+        let key = match resumed {
+            Some(_) => pc,
+            None => match Self::key_at(hooks, pc, cpu.pc_written) {
+                Some(key) => key,
+                None => return self.decline(Decline::Hook),
+            },
         };
         if !cpu.breakpoints.is_empty() && self.adopt_breakpoints(cpu, bus) {
             return self.decline(Decline::Breakpoint);
         }
-        let idx = self.lookup(key);
+        let (idx, at, steps) = match resumed {
+            Some(site) => (site.trace, site.at as usize, site.code),
+            None => (self.lookup(key), 0, 0),
+        };
         if idx == NO_TRACE {
             // Still warming up, or known to have no trace.
             let cold = self.fast[slot(key)].idx == PENDING;
             self.cold = cold;
-            return self.decline(if cold {
-                Decline::Cold
-            } else {
-                Decline::NoTrace
-            });
+            if cold {
+                return self.run_cold(cpu, bus, hooks, room);
+            }
+            return self.decline(Decline::NoTrace);
         }
 
         // As a dispatch begins.
@@ -1070,66 +1205,88 @@ impl Jit {
                 self.decline(Decline::NoTrace)
             };
         }
-        let trace = &self.traces[idx as usize];
-        let Some(f) = trace.f else {
-            // The straight line on is the rest of this trace: no head.
-            self.cold = true;
-            return self.decline(Decline::Compiling);
-        };
 
         // Instructions before the batch ends and before the next timer
         // event (which the last may reach).
         let to_event = (cpu.next_timer_event as u64).saturating_sub(cpu.ccount as u64);
         let fit = to_event.max(1).min(room as u64) as u32;
-        if (to_event.min(room as u64) as usize) < trace.len.min(CHECKPOINT) {
-            let why = if fit == room {
-                Decline::Room
-            } else {
-                Decline::Deadline
+        let time = to_event.min(room as u64) as usize;
+        let check = cpu.irq_check;
+        let f = if steps != 0 && time > 0 && cpu.lcount == 0 && !check {
+            // The site says it all, and what the JIT knows of the trace is
+            // seldom in the cache.
+            steps as TraceFn
+        } else {
+            let trace = &self.traces[idx as usize];
+            let Some(mut f) = (if at > 0 { trace.steps } else { trace.f }) else {
+                // The straight line on is the rest of this trace: no head.
+                self.cold = true;
+                return self.decline(Decline::Compiling);
             };
-            self.resume = trace.checkpoint;
-            return self.run_to_event(cpu, bus, hooks, fit, room, why);
-        }
-        if cpu.lcount > 0
-            && let Some(cut) = trace.loop_cut(cpu.lend)
-        {
-            let fit = fit.min(cut as u32);
-            return self.run_to_event(cpu, bus, hooks, fit, room, Decline::Cut);
-        }
+            if at > 0 && time == 0 || at == 0 && time < trace.first_check {
+                if time > 0
+                    && let Some(steps) = trace.steps
+                {
+                    f = steps;
+                } else {
+                    let why = if fit == room {
+                        Decline::Room
+                    } else {
+                        Decline::Deadline
+                    };
+                    self.resume = trace.checkpoint;
+                    if trace.stops < STOPS {
+                        self.note_stop(idx);
+                    }
+                    return self.run_to_event(cpu, bus, hooks, fit, room, why);
+                }
+            }
+            let trace = &self.traces[idx as usize];
+            if cpu.lcount > 0
+                && let Some(cut) = trace.loop_cut(at, cpu.lend)
+            {
+                let fit = fit.min(cut as u32);
+                return self.run_to_event(cpu, bus, hooks, fit, room, Decline::Cut);
+            }
+
+            // The interrupt check due after the first instruction would find
+            // nothing. If that one changes PS natively, it checks for itself.
+            let native = || match at {
+                0 => trace.native_start,
+                _ => !trace.trace.insns[at].calls_out(),
+            };
+            if check && !native() {
+                return self.decline(Decline::Interrupt);
+            }
+            f
+        };
         let Some(dist) = window_distance(cpu, bus) else {
             return self.decline(Decline::Cut);
         };
-
-        // The interrupt check due after the first instruction would find
-        // nothing. If that one changes PS natively, it checks for itself.
-        let check = cpu.irq_check;
-        if check && !trace.native_start {
-            return self.decline(Decline::Interrupt);
-        }
 
         // The observer sees the state before the chain, once it is known to
         // have run.
         let before = bus.dispatch_observer.is_some().then(|| cpu.clone());
 
         cpu.irq_check = false;
-        let mut ctx = Ctx::new(bus, &self.dyn_links, room);
+        cpu.chain = Ctx::new(bus, hooks, &self.dyn_links, room);
         if self.vectors.0 != cpu.vecbase {
             self.vectors = (cpu.vecbase, hooks.window_vector(cpu.vecbase));
         }
-        ctx.native_vectors = self.vectors.1 && cpu.breakpoints.is_empty();
-        ctx.counted = cpu.ccount;
-        ctx.set_limits(cpu);
+        cpu.chain.native_vectors = self.vectors.1 && cpu.breakpoints.is_empty();
+        cpu.chain.counted = cpu.ccount;
+        cpu.chain.at = at as u32;
+        set_limits(cpu);
+        cpu.ar.recentre();
+        let window = cpu.ar.row_of(cpu.windowbase);
+        let settled = window::settle(cpu, window, dist);
+        debug_assert!(settled, "there is room after recentring");
+        let regs = cpu.ar.address(window);
         // SAFETY: the trace was compiled for this CPU layout, and the
-        // context's pointers outlive the call.
+        // pointers in `chain` outlive the call.
         let r = unsafe {
-            (self.enter.f)(
-                f,
-                cpu as *mut Cpu,
-                &mut ctx,
-                cpu.ccount,
-                ctx.real_limit,
-                dist,
-            )
+            let ccount = cpu.ccount;
+            (self.enter.f)(f, cpu as *mut Cpu, ccount, regs, dist)
         };
 
         // Where it stopped.
@@ -1141,31 +1298,41 @@ impl Jit {
             cpu.pc = link.pc;
             cpu.prev_pc = link.prev_pc;
             cpu.pc_written = link.written;
+            if link.at > 0 && r & LEAVE_MASK == 0 {
+                if link.code != 0 {
+                    self.stopped[core] = link;
+                } else if self.traces[link.trace as usize].stops < STOPS {
+                    self.note_stop(link.trace);
+                }
+            }
         }
         if self.declines.is_some() {
-            self.note_chain_end(cpu, &ctx, r);
+            self.note_chain_end(cpu, r);
         }
-        if !ctx.miss.is_null() {
-            self.link(ctx.miss, &*hooks);
+        if !cpu.chain.miss.is_null() {
+            self.link(cpu.chain.miss, &*hooks);
         }
-        if ctx.dyn_miss != 0 {
+        if cpu.chain.dyn_miss != 0 {
             self.link_dynamic(cpu.pc, &*hooks);
         }
 
         // All it ran is retired but the last instruction, which a helper
-        // left uncounted.
+        // left uncounted. After a hook that is retired too.
+        let retired = cpu.chain.ran > 0 && r & LEAVE_HELPER == 0 && cpu.ccount == cpu.chain.counted;
         let mut ran = if r & LEAVE_HELPER != 0 {
-            ctx.ran + 1
+            cpu.chain.ran + 1
         } else {
-            ctx.ran + cpu.ccount.wrapping_sub(ctx.counted)
+            cpu.chain.ran + cpu.ccount.wrapping_sub(cpu.chain.counted)
         };
         if ran > 0 {
-            if r & LEAVE_HELPER == 0 {
-                let last = cpu.ccount.wrapping_sub(1);
-                count_to(&mut ctx, cpu, last);
-                cpu.ccount = last;
+            if !retired {
+                if r & LEAVE_HELPER == 0 {
+                    let last = cpu.ccount.wrapping_sub(1);
+                    count_to(cpu, last);
+                    cpu.ccount = last;
+                }
+                interp::finish_dispatch(cpu, bus);
             }
-            interp::finish_dispatch(cpu, bus);
             bus.periph.cores[core].ccount = cpu.ccount;
             // The interpreter's dispatch clears it.
             if !cpu.breakpoints.is_empty() {
@@ -1173,12 +1340,12 @@ impl Jit {
             }
             if let (Some(observe), Some(before)) = (&mut bus.dispatch_observer, &before) {
                 observe(Observed::Dispatch(before));
-                if ran - ctx.folded > 1 {
-                    observe(Observed::Unseen(ran - ctx.folded - 1));
+                if ran - cpu.chain.folded > 1 {
+                    observe(Observed::Unseen(ran - cpu.chain.folded - 1));
                 }
             }
             self.stats.block_runs += 1;
-            self.stats.faults += ctx.faults as u64;
+            self.stats.faults += cpu.chain.faults as u64;
             self.stats.instructions += ran as u64;
         } else {
             cpu.irq_check = check;
@@ -1198,16 +1365,32 @@ impl Jit {
         ran
     }
 
+    /// Where in a trace this core's last chain stopped, if the core is still
+    /// there.
+    #[inline(always)]
+    fn resumed(&mut self, cpu: &Cpu) -> Option<Site> {
+        let stopped = &mut self.stopped[cpu.core_id as usize & 1];
+        let site = std::mem::replace(stopped, std::ptr::null());
+        if site.is_null() {
+            return None;
+        }
+        // SAFETY: sites live until a flush, which clears `stopped`.
+        let site = unsafe { *site };
+        let there =
+            cpu.pc == site.pc && cpu.prev_pc == site.prev_pc && cpu.pc_written == site.written;
+        there.then_some(site)
+    }
+
     /// Count a chain's end, when profiling.
     #[cold]
-    fn note_chain_end(&mut self, cpu: &Cpu, ctx: &Ctx, r: u64) {
+    fn note_chain_end(&mut self, cpu: &Cpu, r: u64) {
         let why = if r & LEAVE_SLOW != 0 {
             ChainEnd::Slow
         } else if r & LEAVE_HELPER != 0 {
             ChainEnd::Helper
-        } else if !ctx.miss.is_null() {
+        } else if !cpu.chain.miss.is_null() {
             ChainEnd::Unlinked
-        } else if ctx.dyn_miss != 0 {
+        } else if cpu.chain.dyn_miss != 0 {
             ChainEnd::DynMiss
         } else {
             ChainEnd::Limit

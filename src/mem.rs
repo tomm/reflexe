@@ -80,6 +80,10 @@ pub struct Memory {
     flash_usable_size: u32,
     unmapped_count: u64,
     unmapped_first: u32,
+    /// The guest has mapped its PSRAM differently.
+    psram_moved: bool,
+    /// The host addresses where [`Region::inside`] starts.
+    region_start: [i64; 2],
     code: CodeTracker,
 }
 
@@ -106,9 +110,30 @@ pub struct CodeTracker {
     map_generation: u64,
 }
 
+/// Data RAM mapped in one piece that holds no code, so that generated code
+/// reaches it after no more than a comparison.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Region {
+    Sram,
+    Psram,
+}
+
+impl Region {
+    /// The addresses for which a page either side is in the region too.
+    pub fn inside(self) -> std::ops::Range<u32> {
+        let all = match self {
+            Region::Sram => target::DATA_SRAM,
+            Region::Psram => target::DATA_PSRAM,
+        };
+        all.start + PAGE_SIZE..all.end - PAGE_SIZE
+    }
+}
+
 /// How an address can be reached (see [`Memory::reach`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reach {
+    /// In a region, its base register well inside.
+    Region(Region),
     /// Through the near table, by its base register's page.
     Near,
     /// Mapped, but only its own page's entry (and, for a store, its code
@@ -130,9 +155,11 @@ pub struct RawViews {
     pub near_write: *const i64,
     /// The code line flags, indexed by host address >> [`CODE_LINE_SHIFT`].
     pub code_lines: *const u8,
-    /// The host address of guest address 0 as [`target::DATA_SRAM`], which
-    /// never moves and never holds code, maps it.
-    pub data_sram: i64,
+    /// The host addresses where [`Region::inside`] starts for
+    /// [`Region::Sram`] and [`Region::Psram`]. Only for accesses found to be
+    /// [`Reach::Region`] since the map last changed.
+    pub sram: i64,
+    pub psram: i64,
 }
 
 /// A run of guest pages mapped contiguously into one backing.
@@ -186,6 +213,8 @@ impl Memory {
             flash_usable_size: 0,
             unmapped_count: 0,
             unmapped_first: 0,
+            psram_moved: false,
+            region_start: [0; 2],
             code: CodeTracker {
                 lines: vec![0; ((total + ARENA_PAD) >> CODE_LINE_SHIFT) + 2],
                 pages: vec![false; ((total + ARENA_PAD) >> 12) + 1],
@@ -205,6 +234,11 @@ impl Memory {
                 region.end - region.start,
             )?;
         }
+
+        mem.region_start = [Region::Sram, Region::Psram].map(|region| {
+            let addr = region.inside().start;
+            mem.host_table[(addr >> 12) as usize] + addr as i64
+        });
 
         mem.init_builtin_rom_data();
         mem.flash_usable_size = mem.flash_physical_size();
@@ -286,9 +320,12 @@ impl Memory {
     }
 
     /// Map or unmap one 4 KiB page that never holds code, leaving the map
-    /// generation alone so translations survive.
+    /// generation alone so translations survive. Not one of the data SRAM or
+    /// external RAM, whose place translations may have built in.
     pub fn set_data_page(&mut self, virtual_addr: u32, to: Option<(Backing, u32)>) {
         debug_assert!(!target::is_executable(virtual_addr));
+        debug_assert!(!target::DATA_SRAM.contains(&virtual_addr));
+        debug_assert!(!target::DATA_PSRAM.contains(&virtual_addr));
         debug_assert!(virtual_addr & (PAGE_SIZE - 1) == 0);
         let entry = match to {
             Some((backing, offset)) => {
@@ -311,6 +348,11 @@ impl Memory {
         }
         if entry != UNMAPPED {
             self.guests.entry(entry >> 12).or_default().push(page);
+        }
+
+        if target::DATA_PSRAM.contains(&(page << 12)) {
+            let offset = (page << 12) - target::DATA_PSRAM.start;
+            self.psram_moved |= entry != self.backing_base[Backing::Psram as usize] + offset;
         }
 
         self.host_table[page as usize] = if entry == UNMAPPED {
@@ -448,15 +490,30 @@ impl Memory {
     /// `N` words at `addr`, if they are RAM within one page.
     #[inline(always)]
     pub fn ram_words<const N: usize>(&self, addr: u32) -> Option<[u32; N]> {
-        let h = self.host_range(addr, N * 4)?;
+        let h = match self.data_sram_words(addr, N) {
+            Some(h) => h,
+            None => self.host_range(addr, N * 4)?,
+        };
         let words = self.arena[h..h + N * 4].as_chunks::<4>().0;
         Some(std::array::from_fn(|i| u32::from_le_bytes(words[i])))
+    }
+
+    /// The arena offset of `count` words at `addr` if they are data SRAM,
+    /// where most stacks are: it is mapped in one piece, and holds no code.
+    #[inline(always)]
+    fn data_sram_words(&self, addr: u32, count: usize) -> Option<usize> {
+        let offset = addr.wrapping_sub(target::DATA_SRAM.start) as usize;
+        let last = target::DATA_SRAM.len() - count * 4;
+        (offset <= last).then(|| self.backing_base[Backing::Sram as usize] as usize + offset)
     }
 
     /// The arena offset of `count` words at `addr` (16 at most), if they are
     /// RAM within one page and no translated code.
     #[inline(always)]
     pub fn plain_words(&self, addr: u32, count: usize) -> Option<usize> {
+        if let Some(h) = self.data_sram_words(addr, count) {
+            return Some(h);
+        }
         let h = self.host_range(addr, count * 4)?;
         let (first, last) = (h >> CODE_LINE_SHIFT, (h + count * 4 - 1) >> CODE_LINE_SHIFT);
         (self.code.lines[first] | self.code.lines[last] == 0).then_some(h)
@@ -619,12 +676,20 @@ impl Memory {
             near_read: self.near_read.as_ptr(),
             near_write: self.near_write.as_ptr(),
             code_lines: lines.wrapping_sub(arena_line),
-            data_sram: self.host_table[(target::DATA_SRAM.start >> 12) as usize],
+            sram: self.region_start[0],
+            psram: self.region_start[1],
         }
     }
 
     /// How generated code may reach a load's or store's address.
     pub fn reach(&self, base: u32, addr: u32, store: bool) -> Reach {
+        if Region::Sram.inside().contains(&base) {
+            return Reach::Region(Region::Sram);
+        }
+        if Region::Psram.inside().contains(&base) && !self.psram_moved {
+            return Reach::Region(Region::Psram);
+        }
+
         let near = if store {
             &self.near_write
         } else {
@@ -891,5 +956,47 @@ mod tests {
         assert_eq!(mem.ram_read32(ROM_CTYPE_PTR), Some(ROM_CTYPE_TABLE));
         assert_eq!(mem.ram_read8(ROM_CTYPE_TABLE + 1 + b' ' as u32), Some(0x88));
         assert_eq!(mem.ram_read8(ROM_CTYPE_TABLE + 1 + b'a' as u32), Some(0x42));
+    }
+
+    /// Several words at once are the words that single reads find, up to the
+    /// ends of the data SRAM too, and room for a store is not where there is
+    /// translated code.
+    #[test]
+    fn words_are_as_single_reads() {
+        let mut mem = Memory::new(0).unwrap();
+        let mut runs = Vec::new();
+        for start in [
+            0x3FFA_0000,
+            0x3FFB_1000,
+            0x4000_0000,
+            0x4008_0000,
+            0x400A_0000,
+        ] {
+            runs.extend((0..32).map(|i| start - 64 + i * 4));
+        }
+        for &at in &runs {
+            mem.ram_write32(at, at.wrapping_mul(0x9E37_79B1));
+        }
+
+        for &at in &runs {
+            let single = std::array::from_fn(|i| mem.ram_read32(at + i as u32 * 4));
+            let within_page = at & 0xFFF <= 0xFF0;
+            match mem.ram_words::<4>(at) {
+                Some(words) => assert_eq!(words.map(Some), single, "at {at:#x}"),
+                None => assert!(!within_page || single.contains(&None), "at {at:#x}"),
+            }
+            if let Some(h) = mem.plain_words(at, 4) {
+                assert_eq!(Some(h as u32), mem.host_offset(at), "at {at:#x}");
+            }
+        }
+
+        // One line of code, in RAM that code runs from.
+        let code = 0x4008_0400;
+        mem.mark_code(mem.host_offset(code).unwrap());
+        for i in 0..64 {
+            let at = code - 64 + i * 4;
+            let clear = at + 16 <= code || at >= code + (1 << CODE_LINE_SHIFT);
+            assert_eq!(mem.plain_words(at, 4).is_some(), clear, "at {at:#x}");
+        }
     }
 }

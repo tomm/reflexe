@@ -17,17 +17,23 @@ pub const INTERNAL_LINES: u32 = (1 << 6) | (1 << 7) | (1 << 11) | (1 << 15) | (1
 pub struct IntrMatrix {
     pub map: [[u8; SOURCE_COUNT]; 2],
     source_level: [bool; SOURCE_COUNT],
-    source_level_core: [[bool; SOURCE_COUNT]; 2],
+    /// Each core's level of every source `s`, in bit `s`.
+    levels: [u128; 2],
+    /// The sources each core routes to each line, by bit.
+    routed: [[u128; 32]; 2],
     pending_sources: [u32; 3],
     source_status: [u32; SOURCE_COUNT],
 }
 
 impl IntrMatrix {
     pub fn new() -> IntrMatrix {
+        let mut routed = [0; 32];
+        routed[MAP_RESET as usize] = (1 << SOURCE_COUNT) - 1;
         IntrMatrix {
             map: [[MAP_RESET; SOURCE_COUNT]; 2],
             source_level: [false; SOURCE_COUNT],
-            source_level_core: [[false; SOURCE_COUNT]; 2],
+            levels: [0; 2],
+            routed: [routed; 2],
             pending_sources: [0; 3],
             source_status: [0; SOURCE_COUNT],
         }
@@ -43,8 +49,12 @@ impl IntrMatrix {
             .filter(|&s| {
                 (self.map[core & 1][s] as u32) < 32 && lines & (1 << self.map[core & 1][s]) != 0
             })
-            .map(|s| (s, self.source_level_core[core & 1][s]))
+            .map(|s| (s, self.levels[core & 1] >> s & 1 != 0))
             .collect()
+    }
+
+    fn set_level(&mut self, core: usize, source: usize, assert: bool) {
+        self.levels[core] = self.levels[core] & !(1 << source) | (assert as u128) << source;
     }
 
     /// Mark `source` pending or not, without driving it.
@@ -76,8 +86,7 @@ impl Peripherals {
         }
 
         let m = &self.intr;
-        let asserted = (0..SOURCE_COUNT)
-            .any(|s| m.map[core][s] as u32 == cpu_int && m.source_level_core[core][s]);
+        let asserted = m.levels[core] & m.routed[core][cpu_int as usize] != 0;
         self.drive_line(core, 1 << cpu_int, asserted);
     }
 
@@ -97,6 +106,8 @@ impl Peripherals {
         }
         let old = self.intr.map[core][source] as u32;
         self.intr.map[core][source] = cpu_int as u8;
+        self.intr.routed[core][old as usize] &= !(1 << source);
+        self.intr.routed[core][cpu_int as usize] |= 1 << source;
         self.intr_refresh_line(core, old);
         self.intr_refresh_line(core, cpu_int);
     }
@@ -109,7 +120,7 @@ impl Peripherals {
         }
         self.intr.source_level[source] = assert;
         for core in 0..2 {
-            self.intr.source_level_core[core][source] = assert;
+            self.intr.set_level(core, source, assert);
             let line = self.intr.map[core][source] as u32;
             self.intr_refresh_line(core, line);
         }
@@ -120,11 +131,11 @@ impl Peripherals {
         if core > 1 || source >= SOURCE_COUNT {
             return;
         }
-        self.intr.source_level_core[core][source] = assert;
+        self.intr.set_level(core, source, assert);
         let line = self.intr.map[core][source] as u32;
         self.intr_refresh_line(core, line);
         self.intr.source_level[source] =
-            self.intr.source_level_core[0][source] || self.intr.source_level_core[1][source];
+            (self.intr.levels[0] | self.intr.levels[1]) >> source & 1 != 0;
     }
 
     /// flexe `periph_assert_interrupt`.

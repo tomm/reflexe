@@ -41,7 +41,7 @@ fn describe_cpu(out: &mut String, c: &Cpu) {
     writeln!(out, "cpu{k}.pc_written {}", c.pc_written as u8).unwrap();
     writeln!(out, "cpu{k}.cycle_count {}", c.cycle_count).unwrap();
 
-    for (i, &v) in c.ar.iter().enumerate() {
+    for (i, v) in (0..64).map(|i| (i, c.ar[i])) {
         if v != 0 {
             writeln!(out, "cpu{k}.ar{i} {v:08x}").unwrap();
         }

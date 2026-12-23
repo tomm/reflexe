@@ -6,11 +6,11 @@
 //! Each function changes nothing and says so (0) if anything else may be due
 //! before the vector is done; the chain then leaves, for the interpreter.
 
-use super::emit::Ctx;
 use super::window_distance;
 use crate::bus::Bus;
 use crate::cpu::{Cpu, ps, vecofs};
 use crate::mem::Memory;
+use crate::regfile::RegFile;
 
 /// A distance to the next live window beyond this is no distance: windows are
 /// not checked.
@@ -29,10 +29,10 @@ fn vector_insns(count: usize) -> u32 {
 /// Whether the instruction after `ccount` can fault and the vector run, with
 /// nothing due before the end. `checked`: the fault's dispatch looks at the
 /// timers.
-fn may_run(ctx: &Ctx, cpu: &mut Cpu, ccount: u32, insns: u32, checked: bool) -> bool {
+fn may_run(cpu: &mut Cpu, ccount: u32, insns: u32, checked: bool) -> bool {
     let start = ccount.wrapping_add(1);
-    if !ctx.native_vectors
-        || ctx.real_limit.wrapping_sub(start) as i32 <= insns as i32
+    if !cpu.chain.native_vectors
+        || cpu.chain.real_limit.wrapping_sub(start) as i32 <= insns as i32
         || cpu.irq_is_deliverable(cpu.ps)
     {
         return false;
@@ -46,10 +46,10 @@ fn may_run(ctx: &Ctx, cpu: &mut Cpu, ccount: u32, insns: u32, checked: bool) -> 
 
     // Idle event passes: see `interp::count_unchecked`, and the hook, which
     // has flexe's dispatches where they are observed.
-    if cpu.skip_step != 0 && (!checked || ctx.observed) {
+    if cpu.skip_step != 0 && (!checked || cpu.chain.observed) {
         cpu.ccount = ccount;
         let event = cpu.flexe_event().wrapping_sub(start);
-        if event == 0 || ctx.observed && event <= insns {
+        if event == 0 || cpu.chain.observed && event <= insns {
             return false;
         }
     }
@@ -58,22 +58,36 @@ fn may_run(ctx: &Ctx, cpu: &mut Cpu, ccount: u32, insns: u32, checked: bool) -> 
 
 /// What the fault and its vector leave but for the registers and
 /// WINDOWSTART, with `insns` instructions in the vector at offset `vector`.
-fn finish(ctx: &mut Ctx, cpu: &mut Cpu, ccount: u32, pc: u32, vector: u32, insns: u32) -> u64 {
+fn finish(cpu: &mut Cpu, ccount: u32, pc: u32, vector: u32, insns: u32) -> u64 {
     cpu.epc[0] = pc;
     cpu.ps = (cpu.ps & !(0xF << ps::OWB_SHIFT)) | (cpu.windowbase << ps::OWB_SHIFT);
     cpu.irq_check = false;
     cpu.prev_pc = cpu.vecbase.wrapping_add(vector);
     cpu.pc = pc;
     cpu.pc_written = true;
-    ctx.folded += insns - 1;
-    ctx.faults += 1;
+    cpu.chain.folded += insns - 1;
+    cpu.chain.faults += 1;
     DONE | ccount.wrapping_add(1 + insns) as u64
 }
 
-/// The registers of window `w`, which may wrap, starting at its a0.
+/// Have the register file's ring be as generated code takes it to be, with
+/// the current window in row `at` and the next live one `dist` ahead: from
+/// that one, as last seen, up to all the rows between. Code then reaches what
+/// it may without looking, and only a spill or a fill turns the ring. Where
+/// windows are not checked, it is enough that code sees all four of its own.
+/// False if that takes rows there are not: chains start with room for a while
+/// ([`crate::regfile::RegFile::recentre`]).
 #[inline(always)]
-fn ar(cpu: &Cpu, w: u32, r: usize) -> u32 {
-    cpu.ar[(w as usize * 4 + r) & 63]
+pub fn settle(cpu: &mut Cpu, at: usize, dist: i32) -> bool {
+    let at = at as i32;
+    let first = cpu.ar.first() as i32;
+    if dist <= FARTHEST {
+        cpu.ar.turn_to(at + dist - 16)
+    } else if (first..=first + 12).contains(&at) {
+        true
+    } else {
+        cpu.ar.turn_to(at - 12)
+    }
 }
 
 /// Where the save area of `N` words ending `below` bytes under `top` is.
@@ -88,28 +102,50 @@ pub const NOWHERE: i32 = i32::MIN;
 /// [`window_distance`], after a change to PS.
 ///
 /// # Safety
-/// `ctx` and `cpu` come from a live chain.
-pub unsafe extern "C" fn distance(ctx: *mut Ctx, cpu: *mut Cpu) -> i32 {
+/// `cpu` comes from a live chain.
+pub unsafe extern "C" fn distance(cpu: *mut Cpu) -> i32 {
     // SAFETY: the chain holds the only references for the call.
-    let (cpu, bus) = unsafe { (&*cpu, &*(*ctx).bus) };
-    window_distance(cpu, bus).unwrap_or(NOWHERE)
+    let (cpu, bus) = unsafe { (&mut *cpu, &*(*cpu).chain.bus) };
+    match window_distance(cpu, bus) {
+        Some(dist) if settle(cpu, cpu.ar.row_of(cpu.windowbase), dist) => dist,
+        _ => NOWHERE,
+    }
+}
+
+/// The distance to the next live window after a ROTW to the current one,
+/// whose registers generated code takes to be at `regs`. It need not be live.
+///
+/// # Safety
+/// `cpu` comes from a live chain, whose windows are checked.
+pub unsafe extern "C" fn rotated(cpu: *mut Cpu, regs: *const u32) -> i32 {
+    // SAFETY: the chain holds the only references for the call.
+    let cpu = unsafe { &mut *cpu };
+    let around = (cpu.windowstart | cpu.windowstart << 16) >> (cpu.windowbase & 15);
+    let ahead = (around >> 1).trailing_zeros() as i32 + 1;
+    if ahead > FARTHEST {
+        return NOWHERE;
+    }
+    match settle(cpu, cpu.ar.row_at(regs), ahead) {
+        true => ahead,
+        false => NOWHERE,
+    }
 }
 
 /// An access in window order faults on the nearest live window ahead, and the
 /// overflow vector spills it.
 ///
 /// # Safety
-/// `ctx` and `cpu` come from a live chain, whose windows are checked. The
+/// `cpu` comes from a live chain, whose windows are checked. The
 /// instruction at `pc` is next and faults.
-pub unsafe extern "C" fn overflow(ctx: *mut Ctx, cpu: *mut Cpu, ccount: u32, pc: u32) -> u64 {
+pub unsafe extern "C" fn overflow(cpu: *mut Cpu, ccount: u32, pc: u32) -> u64 {
     // SAFETY: the chain holds the only references for the call.
-    let (ctx, cpu) = unsafe { (&mut *ctx, &mut *cpu) };
-    let bus: &mut Bus = unsafe { &mut *ctx.bus };
-    spill(ctx, cpu, bus, ccount, pc).unwrap_or(0)
+    let cpu = unsafe { &mut *cpu };
+    let bus: &mut Bus = unsafe { &mut *cpu.chain.bus };
+    spill(cpu, bus, ccount, pc).unwrap_or(0)
 }
 
 #[inline(always)]
-fn spill(ctx: &mut Ctx, cpu: &mut Cpu, bus: &mut Bus, ccount: u32, pc: u32) -> Option<u64> {
+fn spill(cpu: &mut Cpu, bus: &mut Bus, ccount: u32, pc: u32) -> Option<u64> {
     let around = (cpu.windowstart | cpu.windowstart << 16) >> cpu.windowbase;
     let ahead = (around >> 1).trailing_zeros() + 1;
     // Its callee is the next live window after it.
@@ -120,32 +156,44 @@ fn spill(ctx: &mut Ctx, cpu: &mut Cpu, bus: &mut Bus, ccount: u32, pc: u32) -> O
     let size = next.min(3);
     let count = size as usize * 4;
     let insns = vector_insns(count);
-    if !may_run(ctx, cpu, ccount, insns, false) {
+    if !may_run(cpu, ccount, insns, false) {
         return None;
     }
 
+    // The ring begins with the window to spill, and ends, once that is done,
+    // with it and those free after it.
     let w = (cpu.windowbase + ahead) & 15;
-    let top = ar(cpu, w, count + 1);
+    let at = cpu.ar.first();
+    debug_assert_eq!(at, cpu.ar.row_of(w));
+    let turned = at as i32 + next as i32;
+    if ahead + next > 16 || !RegFile::reaches(turned) {
+        return None;
+    }
+
+    let [_, top, _, _] = *cpu.ar.row(at + size as usize);
     let mem = &mut bus.mem;
-    let core: [u32; 4] = std::array::from_fn(|r| ar(cpu, w, r));
+    let core = *cpu.ar.row(at);
     let core_at = mem.plain_words(top.checked_sub(16)?, 4)?;
     if count > 4 {
         let [extra_top] = read(mem, core[1], 12)?;
         let below = if count == 8 { 32 } else { 48 };
         let extra_at = mem.plain_words(extra_top.checked_sub(below)?, count - 4)?;
-        let extra: [u32; 8] = std::array::from_fn(|r| ar(cpu, w, r + 4));
         mem.store_words(core_at, &core);
-        mem.store_words(extra_at, &extra[..count - 4]);
+        mem.store_words(extra_at, cpu.ar.row(at + 1));
+        if count > 8 {
+            mem.store_words(extra_at + 16, cpu.ar.row(at + 2));
+        }
         // The vector leaves the link in the spilled window's a0.
-        cpu.ar[(w as usize * 4) & 63] = extra_top;
+        cpu.ar.row_mut(at)[0] = extra_top;
     } else {
         mem.store_words(core_at, &core);
     }
 
+    cpu.ar.turn_to(turned);
     cpu.windowstart &= !(1 << w);
-    ctx.dist = (ahead + next) as i32;
+    cpu.chain.dist = (ahead + next) as i32;
     let vector = vecofs::WINDOW_OVERFLOW4 + (size - 1) * 0x80;
-    Some(finish(ctx, cpu, ccount, pc, vector, insns))
+    Some(finish(cpu, ccount, pc, vector, insns))
 }
 
 /// The RETW at `pc` faults, as its caller's window is not live, and the
@@ -153,43 +201,51 @@ fn spill(ctx: &mut Ctx, cpu: &mut Cpu, bus: &mut Bus, ccount: u32, pc: u32) -> O
 ///
 /// # Safety
 /// As [`overflow`].
-pub unsafe extern "C" fn underflow(ctx: *mut Ctx, cpu: *mut Cpu, ccount: u32, pc: u32) -> u64 {
+pub unsafe extern "C" fn underflow(cpu: *mut Cpu, ccount: u32, pc: u32) -> u64 {
     // SAFETY: the chain holds the only references for the call.
-    let (ctx, cpu) = unsafe { (&mut *ctx, &mut *cpu) };
-    let bus: &mut Bus = unsafe { &mut *ctx.bus };
-    fill(ctx, cpu, bus, ccount, pc).unwrap_or(0)
+    let cpu = unsafe { &mut *cpu };
+    let bus: &mut Bus = unsafe { &mut *cpu.chain.bus };
+    fill(cpu, bus, ccount, pc).unwrap_or(0)
 }
 
 #[inline(always)]
-fn fill(ctx: &mut Ctx, cpu: &mut Cpu, bus: &mut Bus, ccount: u32, pc: u32) -> Option<u64> {
-    let size = ar(cpu, cpu.windowbase, 0) >> 30;
+fn fill(cpu: &mut Cpu, bus: &mut Bus, ccount: u32, pc: u32) -> Option<u64> {
+    let from = cpu.ar.row_of(cpu.windowbase);
+    let [a0, top, _, _] = *cpu.ar.row(from);
+    let size = a0 >> 30;
     if size == 0 {
         return None;
     }
     let w = cpu.windowbase.wrapping_sub(size) & 15;
     let count = size as usize * 4;
     let insns = vector_insns(count);
-    if cpu.windowstart & (1 << w) != 0 || !may_run(ctx, cpu, ccount, insns, true) {
+    if cpu.windowstart & (1 << w) != 0 || !may_run(cpu, ccount, insns, true) {
         return None;
     }
 
     let mem = &bus.mem;
-    let core: [u32; 4] = read(mem, ar(cpu, w, count + 1), 16)?;
-    let mut extra = [0; 8];
+    let core: [u32; 4] = read(mem, top, 16)?;
+    let mut extra = [[0; 4]; 2];
     if count > 4 {
         let [extra_top] = read(mem, core[1], 12)?;
-        if count == 8 {
-            extra[..4].copy_from_slice(&read::<4>(mem, extra_top, 32)?);
-        } else {
-            extra = read(mem, extra_top, 48)?;
+        let below = if count == 8 { 32 } else { 48 };
+        extra[0] = read(mem, extra_top, below)?;
+        if count > 8 {
+            extra[1] = read(mem, extra_top, 32)?;
         }
     }
 
-    for r in 0..count {
-        let v = if r < 4 { core[r] } else { extra[r - 4] };
-        cpu.ar[(w as usize * 4 + r) & 63] = v;
+    // The caller's rows are before this one's, where the ring may not be yet.
+    let at = from as i32 - size as i32;
+    if at < cpu.ar.first() as i32 && !cpu.ar.turn_to(at) {
+        return None;
+    }
+    let at = at as usize;
+    *cpu.ar.row_mut(at) = core;
+    for i in 1..size as usize {
+        *cpu.ar.row_mut(at + i) = extra[i - 1];
     }
     cpu.windowstart |= 1 << w;
     let vector = vecofs::WINDOW_UNDERFLOW4 + (size - 1) * 0x80;
-    Some(finish(ctx, cpu, ccount, pc, vector, insns))
+    Some(finish(cpu, ccount, pc, vector, insns))
 }

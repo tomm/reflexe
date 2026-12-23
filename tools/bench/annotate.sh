@@ -13,6 +13,7 @@
 # Prints the guest instructions, then the host disassembly with the share
 # of the block's samples at each instruction. Samples are matched by offset
 # within the symbol, so the rerun must compile the same block (same length).
+# REFLEXE overrides the binary, as for bench.sh.
 set -e
 cd "$(dirname "$0")/../.."
 data=$1
@@ -21,7 +22,7 @@ shift 2
 dir=$(mktemp -d "${TMPDIR:-/tmp}/reflexe-annotate.XXXXXX")
 trap 'rm -rf "$dir"' EXIT
 
-REFLEXE_JIT_DUMP=$pc target/release/reflexe-agon "$@" > /dev/null 2> "$dir/dump.txt" || true
+REFLEXE_JIT_DUMP=$pc "${REFLEXE:-target/release/reflexe-agon}" "$@" > /dev/null 2> "$dir/dump.txt" || true
 grep '^; 0x' "$dir/dump.txt" | head -64
 code=$(grep '^; code ' "$dir/dump.txt" | head -1)
 [ -n "$code" ] || { echo "block $pc was not compiled in the rerun" >&2; exit 1; }

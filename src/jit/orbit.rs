@@ -34,7 +34,7 @@ use crate::interp::{NativeStub, PcHook};
 use crate::mem::{CODE_LINE_SHIFT, Memory, Reach};
 
 /// The most cycles in a turn.
-const MAX_TURN: u32 = 8192;
+const MAX_TURN: u32 = 4096;
 /// The room a batch must have left for one to be recorded.
 pub const RECORD_ROOM: u32 = MAX_TURN + 512;
 /// The most words of memory a turn may touch.
@@ -117,29 +117,29 @@ fn field_lane(off: u32) -> Option<usize> {
 
 fn words(cpu: &Cpu) -> CpuWords {
     let mut w = [0; CPU_WORDS];
-    w[..64].copy_from_slice(&cpu.ar);
+    w[..64].copy_from_slice(&cpu.ar.all());
     let base = (cpu as *const Cpu).cast::<u8>();
     for (w, off) in w[64..].iter_mut().zip(FIELDS) {
         // SAFETY: each offset is that of a u32 in the CPU.
         *w = unsafe { base.add(off).cast::<u32>().read() };
     }
     w[PC_WRITTEN] = cpu.pc_written as u32;
-    for (w, &size) in w[CALLSIZES..].iter_mut().zip(&cpu.window_callsize) {
+    for (w, &size) in w[CALLSIZES..].iter_mut().zip(&cpu.ar.callsizes()) {
         *w = size as u32;
     }
     w
 }
 
 fn set_words(cpu: &mut Cpu, w: &[u32]) {
-    cpu.ar.copy_from_slice(&w[..64]);
+    cpu.ar.set_all(w[..64].try_into().unwrap());
     let base = (cpu as *mut Cpu).cast::<u8>();
     for (&w, off) in w[64..].iter().zip(FIELDS) {
         // SAFETY: each offset is that of a u32 in the CPU.
         unsafe { base.add(off).cast::<u32>().write(w) };
     }
     cpu.pc_written = w[PC_WRITTEN] != 0;
-    for (&w, size) in w[CALLSIZES..].iter().zip(&mut cpu.window_callsize) {
-        *size = w as u8;
+    for (i, &size) in (0..16).zip(&w[CALLSIZES..]) {
+        cpu.ar.set_callsize(i, size as u8);
     }
     cpu.window_hazard_refresh();
 }
@@ -1437,7 +1437,7 @@ const FIRST_LOOK: u32 = 256;
 const LAST_LOOK: u32 = 1 << 15;
 /// Cycles between tries to record one, likewise.
 const FIRST_TRY: u32 = 1 << 15;
-const LAST_TRY: u32 = 1 << 26;
+const LAST_TRY: u32 = 1 << 27;
 
 /// A wait, in cycles.
 #[derive(Clone, Copy)]

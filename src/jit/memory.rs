@@ -21,6 +21,83 @@ use std::sync::Mutex;
 use cranelift_jit::{BranchProtection, JITMemoryKind, JITMemoryProvider};
 use cranelift_module::ModuleResult;
 
+/// Memory below 2 GB, whose addresses generated code holds in shorter
+/// instructions. Zeroed. None if there is none to be had.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn map_low(len: usize, executable: bool) -> Option<*mut u8> {
+    use libc::*;
+    let exec = if executable { PROT_EXEC } else { 0 };
+    // SAFETY: a new mapping, wherever there is room.
+    let p = unsafe {
+        mmap(
+            std::ptr::null_mut(),
+            len,
+            PROT_READ | PROT_WRITE | exec,
+            MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT,
+            -1,
+            0,
+        )
+    };
+    (p != MAP_FAILED).then_some(p.cast())
+}
+
+/// Give back `len` bytes at `p`, from [`map_low`] and out of use.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn unmap_low(p: *mut u8, len: usize) {
+    // SAFETY: the caller's mapping, which nothing uses any more.
+    unsafe { libc::munmap(p.cast(), len) };
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+fn map_low(_len: usize, _executable: bool) -> Option<*mut u8> {
+    None
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+fn unmap_low(_p: *mut u8, _len: usize) {}
+
+/// A slice that generated code points into: in low memory, if possible. It is
+/// never moved, nor dropped before the code.
+pub enum Low<T: Copy> {
+    Mapped(*mut T, usize),
+    Boxed(*mut T, usize),
+}
+
+impl<T: Copy> Low<T> {
+    pub fn new(value: T, len: usize) -> Low<T> {
+        let bytes = len * size_of::<T>();
+        assert!(bytes > 0 && align_of::<T>() <= 4096);
+        let Some(p) = map_low(bytes, false) else {
+            let boxed = vec![value; len].into_boxed_slice();
+            return Low::Boxed(Box::into_raw(boxed).cast(), len);
+        };
+        let p = p.cast::<T>();
+        for i in 0..len {
+            // SAFETY: in the mapping, which is aligned for any type here.
+            unsafe { p.add(i).write(value) };
+        }
+        Low::Mapped(p, len)
+    }
+
+    pub fn as_mut_ptr(&self) -> *mut T {
+        match *self {
+            Low::Mapped(p, _) | Low::Boxed(p, _) => p,
+        }
+    }
+}
+
+impl<T: Copy> Drop for Low<T> {
+    fn drop(&mut self) {
+        match *self {
+            Low::Mapped(p, len) => unmap_low(p.cast(), len * size_of::<T>()),
+            // SAFETY: from a box in `new`.
+            Low::Boxed(p, len) => {
+                drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(p, len)) })
+            }
+        }
+    }
+}
+
 /// Each chunk's size. A chunk is mapped when the last one fills, and is
 /// committed by the OS only as it is written.
 const CHUNK: usize = 16 << 20;
@@ -68,10 +145,16 @@ impl Chunk {
         let mut at = self.pos.next_multiple_of(align);
         if self.base == 0 || at + size > self.len {
             let len = size.max(CHUNK).next_multiple_of(region::page::size());
-            let mut chunk = region::alloc(len, region::Protection::READ_WRITE_EXECUTE)
-                .map_err(io::Error::other)?;
-            self.base = chunk.as_mut_ptr::<u8>() as usize;
-            std::mem::forget(chunk);
+            self.base = match map_low(len, true) {
+                Some(p) => p as usize,
+                None => {
+                    let mut chunk = region::alloc(len, region::Protection::READ_WRITE_EXECUTE)
+                        .map_err(io::Error::other)?;
+                    let p = chunk.as_mut_ptr::<u8>() as usize;
+                    std::mem::forget(chunk);
+                    p
+                }
+            };
             ask_for_huge_pages(self.base, len);
             self.len = len;
             at = 0;

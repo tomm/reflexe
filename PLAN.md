@@ -1488,9 +1488,68 @@ Learned:
   RETWs all the way round the 16 windows took the one it began in, already
   returned from, for live. Traces have been wrong there since 0.2.0. Neither
   the suite nor `--check-trace` had shown it.
-- Mutations: 12 of the 13 that programs can reach are caught. The other, RETW
-  without a call size, `target` already keeps out of recordings. Three more
-  checks are only for code that changes itself in ways no test does.
+- Mutations: of 16 planted faults the suite caught 11. (This said 12 of 13 at
+  first, which was wrong.) Not caught: RETW without a call size, which
+  `target` already keeps out of recordings; keeping orbits that store to
+  translated lines; not publishing CCOUNT to the devices in `follow`; no
+  check that the stack pointer is in plain memory in the vector flow; and no
+  `stored_lines` check.
+
+#### Busy at 10x (2026-12-23)
+
+| Gcycles per emulated second | before | after | flexe | flexe / after |
+|-|-|-|-|-|
+| Idle, 5 s to 7 s | 0.666 | 0.565 | 7.064 | 12.50 |
+| Busy, 5 s to 7 s | 0.982 | 0.595 | 6.077 | 10.21 |
+| Idle, 8 s to 10 s | | 0.565 | 7.079 | 12.52 |
+| Busy, 8 s to 10 s | | 0.596 | 6.878 | 11.54 |
+
+(Medians of 15 runs for the first window, 9 for the second. Scenario 2.16 to
+1.74, first frame 0.45 to 0.44.) Both targets are met, busy by 2%. Single
+busy runs go from 0.58 to 0.73, so `bench.sh 3` can say less than 10: it gave
+9.90 (0.615 to 6.092) for the same build.
+
+What is new, by what it saves:
+
+- **Registers.** The register file is a ring (`src/regfile.rs`): a trace has
+  its window's registers at one address, and a call moves that. Stores wait
+  until a trace leaves. Calls and ENTRYs store single bytes of PS, so
+  states with its reserved bits set are the interpreter's.
+- **Chains.** Traces may end in RETWs to other callers, hooks and window
+  faults without going back to Rust. They keep nothing in callee-saved
+  registers (`notes/cranelift-tail-no-callee-saves.md`).
+- **Stops.** A trace that events often stop (32 times, `STOPS`) gets a second,
+  stepping version, which can begin and end at any instruction. Cold
+  straight-line code runs in the JIT's own loop.
+- **Memory.** Accesses near a base register known to be in data SRAM or
+  external RAM check just the region. Aligned words of devices are read and
+  written from the trace.
+- **Devices.** Event passes gather their kicks and work out the next event
+  once. The LACT timer waits, uncounted, until its alarm can be near. The
+  interrupt matrix is bit masks, I2S remembers descriptors' times, and the
+  VGA capture makes one pass over the data.
+
+Tried and dropped: event passes inside the chain, the time limit in memory
+only, other values for `STOPS`, and `panic=abort`. Profile-guided
+optimisation gains about 2.7% more, and is not used.
+
+Checked:
+
+- The suite, the golden steady states and both `--check-trace` runs.
+- ARM64 Linux under QEMU and Windows x64 under Wine: the unit tests, before
+  the last tests were added. macOS and Windows ARM64: `cargo check` only.
+  Speed is measured on Linux x64 only.
+- Mutations: 33 planted faults. The suite as it was caught 15. New tests
+  catch 16 more, and `--check-trace` one (core 1's passes not kicking core
+  0). The last, going on in a trace with a loop active, only costs time.
+
+Learned:
+
+- A directed test can pass without coming to what it is for. Two did, for
+  four reasons: no window vectors, a link never made, stops only just after
+  the state was put right, and a stepping version seldom compiled. Only
+  planted faults showed it. Where a test can count the cases it is for, have
+  it assert that there were some.
 
 #### Working notes for a new session
 
@@ -1498,7 +1557,7 @@ Learned:
   need `tools/flexe-trace/build.sh`, which builds `flexe-trace` with
   `--from` and `--perf-ctl`.
 - To check exactness after a change to the JIT:
-  - `cargo test --release`, about 65 s once built;
+  - `cargo test --release`, about 100 s once built;
   - `cargo test --release --test agon steady -- --ignored`, about 10 s
     once `target/steady-golden/` exists;
   - both `--check-trace` runs, about 50 s and 15 s:
@@ -1515,7 +1574,8 @@ Learned:
   - For a new native path, add a directed test in `src/jit/tests.rs`,
     then check that a deliberately broken version of the path fails it.
 - For a quick measurement, run `ONLY=idle FLEXE=none tools/bench/bench.sh 3`
-  (or `ONLY=busy`). Compare builds by alternating two binaries
+  (or `ONLY=busy`). Against the target, run `tools/bench/bench.sh 15`, about
+  5 minutes, with nothing else running. Compare builds by alternating two binaries
   (`REFLEXE=path`) over two rounds, with `REFLEXE_JIT_SYNC=1` for a fixed
   code layout (see "Per-block overhead").
 - For the base binary, build in a `git worktree`

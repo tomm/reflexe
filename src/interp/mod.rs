@@ -184,9 +184,13 @@ pub fn fire_timers(cpu: &mut Cpu, bus: &mut Bus) {
     }
 
     link_sync(cpu, bus);
-    bus.periph
-        .eval_events(&mut bus.mem, cpu.core_id as usize & 1);
-    recompute_next_timer(cpu, bus);
+    let core = cpu.core_id as usize & 1;
+    if bus.periph.eval_events(&mut bus.mem, core) {
+        // Applying it is all that recomputing it again would do.
+        link_sync(cpu, bus);
+    } else {
+        recompute_next_timer(cpu, bus);
+    }
     if cpu.skip_events {
         skip_idle_passes(cpu, bus);
     }

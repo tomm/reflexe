@@ -14,6 +14,15 @@ use crate::mem::Reach;
 /// The most instructions in a trace.
 pub const MAX_TRACE: usize = 64;
 
+/// A trace this long ends where another begins: going on would only copy
+/// that one.
+const LONG_TRACE: usize = 48;
+
+/// A trace that got too long is cut back to outside the calls it has yet to
+/// return from, if that leaves this much: a RETW then finds in its own trace
+/// the call that it returns from.
+const MIN_CUT: usize = 16;
+
 /// How long a window vector may take before the recording gives up on it.
 const VECTOR_DISPATCHES: usize = 64;
 
@@ -52,12 +61,14 @@ pub(super) fn in_window_vector(cpu: &Cpu, pc: u32) -> bool {
 
 /// Run on from the CPU's PC for at most `room` instructions, recording. The
 /// trace never goes over a breakpoint, or a hook that must be called.
+/// `is_head` tells whether a trace begins at a PC.
 pub fn record<H: PcHook>(
     cpu: &mut Cpu,
     bus: &mut Bus,
     hooks: &mut H,
     room: u32,
     breakpoints: &[u32],
+    is_head: impl Fn(u32) -> bool,
 ) -> Recording {
     let mut r = Recording {
         insns: Vec::new(),
@@ -69,7 +80,18 @@ pub fn record<H: PcHook>(
     let mut rotated = false;
     let mut loops = false;
 
-    while r.insns.len() < MAX_TRACE {
+    // Calls it has yet to return from, and the last point with none.
+    let mut depth = 0u32;
+    let mut outer = 0;
+    let mut long = false;
+    loop {
+        if depth == 0 {
+            outer = r.insns.len();
+        }
+        if r.insns.len() >= MAX_TRACE {
+            long = true;
+            break;
+        }
         if !on {
             r.cut = true;
             break;
@@ -79,6 +101,10 @@ pub fn record<H: PcHook>(
             break;
         }
         let hook = cpu.pc_written && hooks.may_hook(pc);
+        if r.insns.len() >= LONG_TRACE && is_head(pc) {
+            long = true;
+            break;
+        }
 
         // Past a ROTW, the trace runs an instruction again itself after an
         // overflow, which is an arrival that a hook would see.
@@ -134,6 +160,11 @@ pub fn record<H: PcHook>(
             insn.into = Some(cpu.pc);
         }
         r.insns.push(insn);
+        match insn.op {
+            Op::Call(1.., _) | Op::CallReg(1.., _) => depth += 1,
+            Op::Retw => depth = depth.saturating_sub(1),
+            _ => {}
+        }
         if !fell && !went {
             // An interrupt, an exception, a loop's end or a helper that
             // jumps.
@@ -159,6 +190,9 @@ pub fn record<H: PcHook>(
         }
     }
 
+    if long && depth > 0 && outer >= MIN_CUT {
+        r.insns.truncate(outer);
+    }
     if let Some(last) = r.insns.last_mut() {
         last.into = None;
     }

@@ -250,7 +250,7 @@ pub(super) fn access_check(cpu: &mut Cpu, bus: &Bus, insn: u32, len: u32) -> boo
 /// A window's creation call size: recorded at ENTRY, else from its a0,
 /// else CALL8.
 fn callsize_of(cpu: &Cpu, widx: u32) -> u32 {
-    match cpu.window_callsize[(widx & 0xF) as usize] as u32 {
+    match cpu.ar.callsize(widx) as u32 {
         0 => match phys_read(cpu, widx, 0) >> 30 {
             0 => 2,
             n => n,
@@ -389,7 +389,7 @@ fn synth_fill(cpu: &mut Cpu, bus: &mut Bus, ret_wb: u32, owb: u32, callsize: u32
     // a0's top bits give the restored window's true call size.
     let healed = phys_read(cpu, ret_wb, 0) >> 30;
     if healed != 0 {
-        cpu.window_callsize[(ret_wb & 0xF) as usize] = healed as u8;
+        cpu.ar.set_callsize(ret_wb, healed as u8);
     }
 
     if callsize >= 2 {
@@ -424,7 +424,7 @@ pub(super) fn exec_retw(cpu: &mut Cpu, bus: &mut Bus, len: u32) {
     let mut n = (a0 >> 30) & 3;
     if n == 0 {
         // A frame whose a0 carries no call size: use the one ENTRY recorded.
-        n = cpu.window_callsize[cpu.windowbase as usize] as u32;
+        n = cpu.ar.callsize(cpu.windowbase) as u32;
         if n == 0 {
             n = 4;
         }
@@ -502,7 +502,7 @@ pub(super) fn exec_entry(cpu: &mut Cpu, bus: &mut Bus, insn: u32) {
     cpu.windowbase = (owb + callinc) & 0xF;
     cpu.windowstart |= 1 << cpu.windowbase;
     cpu.window_hazard_refresh();
-    cpu.window_callsize[cpu.windowbase as usize] = callinc as u8;
+    cpu.ar.set_callsize(cpu.windowbase, callinc as u8);
 
     // ENTRY leaves PS.CALLINC alone; only CALLn/CALLXn write it.
     cpu.ps = (cpu.ps & !(0xF << ps::OWB_SHIFT)) | (owb << ps::OWB_SHIFT);

@@ -94,13 +94,20 @@ impl Bus {
     /// Whether an access to `addr` was refused (and recorded) by
     /// [`Bus::region_protection`].
     fn refused(&mut self, addr: u32, store: bool) -> bool {
-        if !self.region_protection || self.dtlb[(addr >> 29) as usize] != REGION_ILLEGAL {
+        if !self.refuses(addr) {
             return false;
         }
         if self.access_fault.is_none() {
             self.access_fault = Some(AccessFault { addr, store });
         }
         true
+    }
+
+    /// Whether an access to `addr` that is not to plain memory would be
+    /// refused.
+    #[inline(always)]
+    pub fn refuses(&self, addr: u32) -> bool {
+        self.region_protection && self.dtlb[(addr >> 29) as usize] == REGION_ILLEGAL
     }
 
     /// Whether an access was refused since the interpreter last cleared

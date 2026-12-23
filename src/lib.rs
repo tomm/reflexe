@@ -11,6 +11,7 @@ pub mod jit;
 pub mod loader;
 pub mod mem;
 pub mod periph;
+pub mod regfile;
 pub mod replay;
 pub mod rom;
 pub mod session;

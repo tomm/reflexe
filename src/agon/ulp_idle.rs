@@ -20,6 +20,7 @@
 
 use super::{Access, Ps2, ULP_TICKS_PER_US};
 use crate::periph::ulp::{Ulp, UlpBus};
+use crate::target::Backing;
 
 /// RTC slow memory, where the ULP's program and data live.
 const RTC_SLOW: std::ops::Range<u32> = 0x5000_0000..0x5000_2000;
@@ -79,21 +80,45 @@ struct Step {
 }
 
 /// A pass from its first step's state back to it: its steps, its length,
-/// and what it read and wrote.
+/// and what it read and wrote, which had these values throughout.
 #[derive(Default)]
 struct Pass {
     steps: Vec<Step>,
     ticks: u64,
     instructions: u64,
-    reads: Vec<(u32, u32)>,
-    writes: Vec<(u32, u32)>,
+    /// In RTC slow memory: runs of bytes, by their offsets.
+    runs: Vec<(usize, Vec<u8>)>,
+    registers: Vec<(u32, u32)>,
 }
 
 impl Pass {
     /// Whether the pass would go the same way now, and change nothing.
     fn holds(&self, a: &mut Access) -> bool {
-        self.reads.iter().all(|&(addr, v)| a.read32(addr) == v)
-            && self.writes.iter().all(|&(addr, v)| a.read32(addr) == v)
+        let slow = a.bus.mem.backing(Backing::RtcSlow);
+        let run_holds = |(at, bytes): &(usize, Vec<u8>)| slow[*at..].starts_with(bytes);
+        self.runs.iter().all(run_holds)
+            && self.registers.iter().all(|&(addr, v)| a.read32(addr) == v)
+    }
+
+    /// Take the words the pass read and wrote. False if one had two values.
+    fn set_words(&mut self, mut words: Vec<(u32, u32)>) -> bool {
+        words.sort_unstable();
+        words.dedup();
+        if words.windows(2).any(|w| w[0].0 == w[1].0) {
+            return false;
+        }
+        for (addr, v) in words {
+            if !RTC_SLOW.contains(&addr) {
+                self.registers.push((addr, v));
+                continue;
+            }
+            let at = (addr - RTC_SLOW.start) as usize;
+            match self.runs.last_mut() {
+                Some((from, bytes)) if *from + bytes.len() == at => bytes.extend(v.to_le_bytes()),
+                _ => self.runs.push((at, v.to_le_bytes().to_vec())),
+            }
+        }
+        true
     }
 
     /// The ULP clocks and instructions from step `from` on to step `to`,
@@ -129,6 +154,8 @@ impl Pass {
 /// A pass being recorded, and whether it can be skipped so far.
 struct Recording {
     pass: Pass,
+    /// Each word read or written, and its value.
+    words: Vec<(u32, u32)>,
     ticks0: u64,
     instructions0: u64,
     steady: bool,
@@ -147,7 +174,7 @@ impl UlpBus for Recorder<'_, '_> {
         if !RTC_SLOW.contains(&addr) && !STEADY_REGISTERS.contains(&addr) {
             self.rec.steady = false;
         }
-        self.rec.pass.reads.push((addr, v));
+        self.rec.words.push((addr, v));
         v
     }
 
@@ -155,7 +182,7 @@ impl UlpBus for Recorder<'_, '_> {
         if !RTC_SLOW.contains(&addr) || self.a.read32(addr) != value {
             self.rec.steady = false;
         }
-        self.rec.pass.writes.push((addr, value));
+        self.rec.words.push((addr, value));
         self.a.write32(addr, value);
     }
 
@@ -260,7 +287,7 @@ impl Idle {
             return;
         }
         let mut r = self.recording.take().expect("checked above");
-        if r.steady {
+        if r.steady && r.pass.set_words(r.words) {
             r.pass.ticks = ulp.ticks - r.ticks0;
             r.pass.instructions = ulp.instructions - r.instructions0;
             self.pass = Some(r.pass);
@@ -281,6 +308,7 @@ impl Idle {
         }
         self.recording = Some(Recording {
             pass: Pass::default(),
+            words: Vec::new(),
             ticks0: ulp.ticks,
             instructions0: ulp.instructions,
             steady: true,

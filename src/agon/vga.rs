@@ -6,8 +6,6 @@
 
 const RASTER_COLUMNS: usize = 1408;
 const RASTER_ROWS: usize = 1200;
-const SCREEN_COLUMNS: usize = 1024;
-const SCREEN_ROWS: usize = 768;
 
 /// One of the Agon VDP's standard modelines.
 struct Timing {
@@ -104,14 +102,27 @@ const MODES: [Timing; 9] = [
     },
 ];
 
+/// Where a published frame is in its raster.
+#[derive(Clone, Copy)]
+struct Crop {
+    left: usize,
+    top: usize,
+    repeat: usize,
+}
+
 pub struct Vga {
-    raster: Vec<u8>,
-    /// The last complete frame's pixels, as captured (6-bit colours).
-    indexed: Vec<u8>,
+    /// The raster being scanned, and the one that the last complete frame
+    /// was. They change places at each frame, so publishing copies nothing.
+    rasters: [Vec<u8>; 2],
+    /// Which of them is being scanned.
+    scanned: usize,
+    /// For each row, which of them has it as it is, and how many columns
+    /// were scanned into it since the other had.
+    latest: Vec<(u8, u16)>,
+    /// Where the last complete frame is in the other raster.
+    shown: Crop,
     /// That frame as packed RGB, made when first asked for.
     rgb: std::cell::OnceCell<Vec<u8>>,
-    /// A DMA buffer's pixels in order, kept to reuse.
-    pixels: Vec<u8>,
     scan_x: u32,
     scan_y: u32,
     scan_columns: u32,
@@ -143,14 +154,41 @@ impl Default for Vga {
     }
 }
 
+/// The sync bits of eight pixels.
+const SYNCS: u64 = 0xC0C0_C0C0_C0C0_C0C0;
+
+/// Pixels looked at together for a change of the sync levels.
+const BLOCK: usize = 64;
+
+/// Put the bytes of DMA words into pixel order: each word carries its bytes
+/// in swapped halves, so 2, 3, 0, 1. Returns the bits in which any differs
+/// from `previous`, gathered into a word.
+#[inline(always)]
+fn put_in_order(data: &[u8], pixels: &mut [u8], previous: u8) -> u32 {
+    let levels = u32::from_ne_bytes([previous; 4]);
+    let words = data.as_chunks::<4>().0;
+    let mut changes = 0;
+    for (p, w) in pixels.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+        let w = u32::from_ne_bytes(*w);
+        changes |= w ^ levels;
+        *p = w.rotate_left(16).to_ne_bytes();
+    }
+    changes
+}
+
 impl Vga {
     /// 640x480 until the firmware reports a mode.
     pub fn new() -> Vga {
         Vga {
-            raster: vec![0; RASTER_ROWS * RASTER_COLUMNS],
-            indexed: vec![0; SCREEN_COLUMNS * SCREEN_ROWS],
+            rasters: std::array::from_fn(|_| vec![0; RASTER_ROWS * RASTER_COLUMNS]),
+            scanned: 0,
+            latest: vec![(0, 0); RASTER_ROWS],
+            shown: Crop {
+                left: 0,
+                top: 0,
+                repeat: 1,
+            },
             rgb: std::cell::OnceCell::new(),
-            pixels: Vec::new(),
             scan_x: 0,
             scan_y: 0,
             scan_columns: 0,
@@ -176,16 +214,15 @@ impl Vga {
 
     /// The last complete frame, as packed RGB.
     pub fn frame(&self) -> &[u8] {
-        let n = (self.width * self.height) as usize;
+        let (width, height) = (self.width as usize, self.height as usize);
         self.rgb.get_or_init(|| {
-            let mut rgb = vec![0; n * 3];
-            for (out, &c) in rgb
-                .as_chunks_mut::<3>()
-                .0
-                .iter_mut()
-                .zip(&self.indexed[..n])
-            {
-                *out = RGB[c as usize & 0x3F];
+            let raster = &self.rasters[self.scanned ^ 1];
+            let Crop { left, top, repeat } = self.shown;
+            let mut rgb = Vec::with_capacity(width * height * 3);
+            for y in 0..height {
+                let row = (top + y * repeat) * RASTER_COLUMNS;
+                let line = &raster[row + left..][..width];
+                rgb.extend(line.iter().flat_map(|&c| RGB[c as usize & 0x3F]));
             }
             rgb
         })
@@ -225,64 +262,86 @@ impl Vga {
         }
         self.pixel_rate = rate;
 
-        // Each 32-bit I2S word carries its bytes in swapped halves: in
-        // order, bytes 2, 3, 0, 1.
-        let mut pixels = std::mem::take(&mut self.pixels);
-        pixels.resize(data.len(), 0);
-        for (p, w) in pixels
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .zip(data.as_chunks::<4>().0)
-        {
-            *p = [w[2], w[3], w[0], w[1]];
+        let (blocks, rest) = data.as_chunks::<BLOCK>();
+        for block in blocks {
+            let mut pixels = [0; BLOCK];
+            let changes = put_in_order(block, &mut pixels, self.previous_pixel);
+            if changes & 0xC0C0_C0C0 == 0 {
+                self.store_block(&pixels);
+            } else {
+                self.scan_edges(&pixels);
+            }
+            self.previous_pixel = pixels[BLOCK - 1];
         }
-
-        // Most buffers hold the sync levels as they are.
-        let levels = u32::from_ne_bytes([self.previous_pixel; 4]);
-        let changes = data
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .fold(0, |changes, &w| changes | (u32::from_ne_bytes(w) ^ levels));
-        if changes & 0xC0C0_C0C0 == 0 {
-            self.store_run(&pixels);
-            self.previous_pixel = pixels.last().copied().unwrap_or(self.previous_pixel);
-            self.pixels = pixels;
-            return;
+        if !rest.is_empty() {
+            let mut pixels = [0; BLOCK];
+            let pixels = &mut pixels[..rest.len()];
+            put_in_order(rest, pixels, self.previous_pixel);
+            self.scan_edges(pixels);
+            self.previous_pixel = pixels[rest.len() - 1];
         }
+    }
 
-        // Runs between sync edges go to the raster whole; at an edge, the
-        // edge's effect, then its pixel. Eight pixels with no falling edge
-        // among them (nor from the one before) are passed over at once.
+    /// Pixels that may have sync edges among them. Runs between edges go to
+    /// the raster whole; at an edge, its effect, then its pixel.
+    fn scan_edges(&mut self, pixels: &[u8]) {
         let mut previous = self.previous_pixel;
         let mut start = 0;
-        let mut i = 0;
-        while i < pixels.len() {
-            if i > 0 && i + 8 <= pixels.len() {
-                let word = |at: usize| u64::from_le_bytes(pixels[at..at + 8].try_into().unwrap());
-                if word(i - 1) & !word(i) & 0xC0C0_C0C0_C0C0_C0C0 == 0 {
-                    previous = pixels[i + 7];
-                    i += 8;
+        let mut at = 0;
+        while at < pixels.len() {
+            // Eight with no falling edge at a time.
+            if let Some(word) = pixels[at..].first_chunk::<8>() {
+                let w = u64::from_le_bytes(*word);
+                if (w << 8 | previous as u64) & !w & SYNCS == 0 {
+                    previous = word[7];
+                    at += 8;
                     continue;
                 }
             }
-            let c = pixels[i];
-            if previous & !c & 0xC0 != 0 {
-                self.store_run(&pixels[start..i]);
-                self.sync_edges(previous, c);
-                start = i;
+
+            let end = (at + 8).min(pixels.len());
+            for i in at..end {
+                let c = pixels[i];
+                if previous & !c & 0xC0 != 0 {
+                    self.store_run(&pixels[start..i]);
+                    self.sync_edges(previous, c);
+                    start = i;
+                }
+                previous = c;
             }
-            previous = c;
-            i += 1;
+            at = end;
         }
         self.store_run(&pixels[start..]);
-        self.previous_pixel = previous;
-        self.pixels = pixels;
+    }
+
+    /// The scan leaves its row. What it did not reach there is as it was,
+    /// which only the other raster may have.
+    fn end_row(&mut self) {
+        let y = self.scan_y as usize;
+        if !self.scan_started || y >= RASTER_ROWS {
+            return;
+        }
+        let reached = self.scan_x.min(RASTER_COLUMNS as u32) as u16;
+        let (at, columns) = self.latest[y];
+        if at as usize == self.scanned {
+            self.latest[y].1 = columns.max(reached);
+            return;
+        }
+
+        self.latest[y] = (self.scanned as u8, reached);
+        if reached < columns {
+            let row = y * RASTER_COLUMNS;
+            let rest = row + reached as usize..row + columns as usize;
+            let [a, b] = &mut self.rasters;
+            let (to, from) = if self.scanned == 0 { (a, b) } else { (b, a) };
+            to[rest.clone()].copy_from_slice(&from[rest]);
+        }
     }
 
     /// What a pixel after `previous` does on a falling sync edge.
     fn sync_edges(&mut self, previous: u8, c: u8) {
+        self.end_row();
+
         // VSync falling: the end of a frame.
         if c & 0x80 == 0 && previous & 0x80 != 0 {
             if self.scan_started && (self.scan_y as usize) < RASTER_ROWS {
@@ -303,27 +362,47 @@ impl Vga {
         }
     }
 
+    /// [`Self::store_run`], for a block.
+    #[inline(always)]
+    fn store_block(&mut self, pixels: &[u8; BLOCK]) {
+        let (x, y) = (self.scan_x as usize, self.scan_y as usize);
+        if self.scan_started && y < RASTER_ROWS && x + BLOCK <= RASTER_COLUMNS {
+            let raster = &mut self.rasters[self.scanned][y * RASTER_COLUMNS + x..];
+            *raster.first_chunk_mut().expect("the row has room") = *pixels;
+            self.scan_x += BLOCK as u32;
+        } else {
+            self.store_run(pixels);
+        }
+    }
+
     /// Pixels with no sync edge among them, from the scan position on.
     fn store_run(&mut self, run: &[u8]) {
-        if run.is_empty() {
-            return;
-        }
         // The column count wraps as the pixel-by-pixel scan's would.
         let to_wrap = (u32::MAX - self.scan_x) as usize + 1;
         if run.len() > to_wrap {
-            self.store_run(&run[..to_wrap]);
-            self.store_run(&run[to_wrap..]);
+            self.store_wrapping(run, to_wrap);
             return;
         }
         if self.scan_started && (self.scan_y as usize) < RASTER_ROWS {
             let x = self.scan_x as usize;
             if x < RASTER_COLUMNS {
-                let n = run.len().min(RASTER_COLUMNS - x);
                 let row = self.scan_y as usize * RASTER_COLUMNS;
-                self.raster[row + x..row + x + n].copy_from_slice(&run[..n]);
+                let rest = &mut self.rasters[self.scanned][row + x..row + RASTER_COLUMNS];
+                match rest.get_mut(..run.len()) {
+                    Some(to) => to.copy_from_slice(run),
+                    None => rest.copy_from_slice(&run[..rest.len()]),
+                }
             }
         }
         self.scan_x = self.scan_x.wrapping_add(run.len() as u32);
+    }
+
+    #[cold]
+    fn store_wrapping(&mut self, run: &[u8], to_wrap: usize) {
+        // The row has been scanned to its end, which the count forgets.
+        self.end_row();
+        self.store_run(&run[..to_wrap]);
+        self.store_run(&run[to_wrap..]);
     }
 
     /// Mode changes briefly expose incomplete rasters: only a complete frame
@@ -337,13 +416,13 @@ impl Vga {
             return;
         }
 
-        // Only the colours now: RGB when the frame is asked for.
-        let width = self.screen_width as usize;
-        for y in 0..self.screen_height as usize {
-            let row = (self.crop_top as usize + y * self.scan_repeat as usize) * RASTER_COLUMNS;
-            let line = &self.raster[row + self.crop_left as usize..][..width];
-            self.indexed[y * width..][..width].copy_from_slice(line);
-        }
+        // The next frame is scanned over the one before this.
+        self.scanned ^= 1;
+        self.shown = Crop {
+            left: self.crop_left as usize,
+            top: self.crop_top as usize,
+            repeat: self.scan_repeat as usize,
+        };
         self.rgb = std::cell::OnceCell::new();
 
         self.width = self.screen_width;
@@ -375,14 +454,31 @@ const RGB: [[u8; 3]; 64] = {
 mod tests {
     use super::*;
 
-    /// The capture as flexe's callback does it, a pixel at a time.
-    fn capture_by_pixel(v: &mut Vga, data: &[u8]) {
+    /// One raster, and the frame copied out of it.
+    struct Copied {
+        raster: Vec<u8>,
+        frame: Vec<u8>,
+    }
+
+    /// The capture as flexe's callback does it, a pixel at a time, with only
+    /// the scan's state in `v`.
+    fn capture_by_pixel(v: &mut Vga, to: &mut Copied, data: &[u8]) {
         for i in 0..data.len() {
             let c = data[i ^ 2];
             if c & 0x80 == 0 && v.previous_pixel & 0x80 != 0 {
                 if v.scan_started && (v.scan_y as usize) < RASTER_ROWS {
                     v.scan_rows = v.scan_y + 1;
+                    let frames = v.frames;
                     v.publish_frame();
+                    if v.frames != frames {
+                        to.frame.clear();
+                        for y in 0..v.height {
+                            let row = (v.crop_top + y * v.scan_repeat) as usize * RASTER_COLUMNS;
+                            let line = &to.raster[row + v.crop_left as usize..][..v.width as usize];
+                            to.frame
+                                .extend(line.iter().flat_map(|&c| RGB[c as usize & 0x3F]));
+                        }
+                    }
                 }
                 v.scan_started = true;
                 v.scan_y = u32::MAX;
@@ -398,7 +494,7 @@ mod tests {
                 && (v.scan_y as usize) < RASTER_ROWS
                 && (v.scan_x as usize) < RASTER_COLUMNS
             {
-                v.raster[v.scan_y as usize * RASTER_COLUMNS + v.scan_x as usize] = c;
+                to.raster[v.scan_y as usize * RASTER_COLUMNS + v.scan_x as usize] = c;
             }
             v.scan_x = v.scan_x.wrapping_add(1);
             v.previous_pixel = c;
@@ -438,14 +534,15 @@ mod tests {
         }
 
         // Lines of 672 with an HSync pulse; every 806 lines (403 doubled),
-        // VSync. The first frame has lines of other widths, so is dropped.
+        // VSync. A frame whose last line has another width is dropped, as
+        // the third is. Some others are short too, and show what was there.
         let mut signal = Vec::new();
-        for line in 0..4000u32 {
+        for line in 0..8000u32 {
             let vsync = if line % 806 < 3 { 0 } else { 0x80 };
-            let width = if line < 806 && next(8) == 0 {
-                600 + next(200)
-            } else {
-                672
+            let width = match line % 806 {
+                805 if line / 806 == 2 => 500,
+                1..805 if next(8) == 0 => 530 + next(300),
+                _ => 672,
             };
             let pulse = 1 + next(2) * 60;
             for x in 0..width {
@@ -464,16 +561,23 @@ mod tests {
         for w in signal[..words * 4].as_chunks::<4>().0 {
             bytes.extend_from_slice(&[w[2], w[3], w[0], w[1]]);
         }
+        let mut copied = Copied {
+            raster: vec![0; RASTER_ROWS * RASTER_COLUMNS],
+            frame: Vec::new(),
+        };
         let mut at = 0;
         while at < bytes.len() {
             let n = ((1 + next(2048)) as usize * 4).min(bytes.len() - at);
+            let before = fast.frames;
             fast.capture(&bytes[at..at + n], 1, 8, 1);
-            capture_by_pixel(&mut slow, &bytes[at..at + n]);
+            let frames = fast.frames;
+            capture_by_pixel(&mut slow, &mut copied, &bytes[at..at + n]);
             assert_eq!(state(&fast), state(&slow), "after byte {at}");
+            if frames > before {
+                assert!(fast.frame() == copied.frame, "frame {frames}");
+            }
             at += n;
         }
-        assert!(fast.frames > 0, "no frame completed: {:?}", state(&fast));
-        assert!(fast.raster == slow.raster);
-        assert!(fast.frame() == slow.frame());
+        assert!(fast.frames >= 6, "few frames completed: {:?}", state(&fast));
     }
 }

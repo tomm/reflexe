@@ -52,3 +52,18 @@ packing, with layout noise, it measured about −3% on both.
 It means carrying a patched copy of `cranelift-codegen` and redoing the
 patch at every Cranelift upgrade. An upstream option for a tail convention
 without callee-saves would remove the need.
+
+## What is done instead (2026-12-23)
+
+Stock Cranelift has a convention like the patched one: `CallConv::Winch`
+saves no registers, as long as every argument and the result are in
+registers. Traces and stubs use it in x86-64 release builds (`CHAIN_CONV` in
+`src/jit/emit.rs`), with `Enter` keeping the callee-saved registers for Rust.
+
+Officially, only `Tail` functions may make tail calls. In 0.138.1 just the
+verifier and a debug assertion say so, and release builds have neither, so
+this rests on behaviour that Cranelift does not promise:
+
+- After a Cranelift upgrade, run the whole suite in release before trusting
+  it. If it breaks, set `CHAIN_CONV` to `Tail`: all works the same, slower.
+- Debug builds and other architectures use `Tail`.

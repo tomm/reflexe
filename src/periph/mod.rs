@@ -119,35 +119,20 @@ pub enum EventSource {
     Deferred,
 }
 
-/// Sources a classic ESP32 registers that the Agon firmware never starts
-/// (FRC, UHCI, SDMMC, TWAI, RMT) are left out: unconfigured,
-/// they have no events and drop out of the candidates at the first
-/// recompute. LEDC and MCPWM stay, though Agon leaves them unconfigured too:
-/// their passes are continuous and end in a kick that recomputes both cores'
-/// next events, which moves the other core's deadline. PCNT stays as
-/// a source with no events: GPIO-matrix routing and DPORT kick it.
 /// The sources whose next event is always none: they only kick.
 const EVENTLESS: u32 =
     1 << EventSource::Ledc as u32 | 1 << EventSource::Pcnt as u32 | 1 << EventSource::Mcpwm as u32;
 
-/// In discriminant order: source `i` is bit `i`.
-const EVENT_SOURCES: &[EventSource] = &[
-    EventSource::Timg,
-    EventSource::Lact,
-    EventSource::I2s,
-    EventSource::Ledc,
-    EventSource::Pcnt,
-    EventSource::Mcpwm,
-    EventSource::Deferred,
-];
-
-const _: () = {
-    let mut i = 0;
-    while i < EVENT_SOURCES.len() {
-        assert!(EVENT_SOURCES[i] as usize == i);
-        i += 1;
-    }
-};
+/// All the sources, by bit.
+///
+/// Those a classic ESP32 registers that the Agon firmware never starts
+/// (FRC, UHCI, SDMMC, TWAI, RMT) are left out: unconfigured, they have no
+/// events and drop out of the candidates at the first recompute. LEDC and
+/// MCPWM stay, though Agon leaves them unconfigured too: their passes are
+/// continuous and end in a kick that recomputes both cores' next events,
+/// which moves the other core's deadline. PCNT stays as a source with no
+/// events: GPIO-matrix routing and DPORT kick it.
+const EVENT_SOURCES: u32 = (1 << (EventSource::Deferred as u32 + 1)) - 1;
 
 pub struct Peripherals {
     pub cores: [CoreLink; 2],
@@ -180,6 +165,10 @@ pub struct Peripherals {
     pub event_clock: PeriphClock,
     event_registered: u32,
     event_candidates: [u32; 2],
+    /// An event pass is on, and the kicks in it have yet to recompute the
+    /// next events of the cores in `pass_kicks` (by bit).
+    in_pass: bool,
+    pass_kicks: u32,
 }
 
 impl Peripherals {
@@ -208,6 +197,8 @@ impl Peripherals {
             event_clock: PeriphClock::default(),
             event_registered: 0,
             event_candidates: [0; 2],
+            in_pass: false,
+            pass_kicks: 0,
         };
         for c in &mut p.cores {
             c.event = u32::MAX;
@@ -251,9 +242,8 @@ impl Peripherals {
         self.timg_clock.anchor(ccount);
         self.timg.anchor(self.timg_clock.cycles);
 
-        let all = EVENT_SOURCES.iter().fold(0, |m, &s| m | 1 << s as u32);
-        self.event_registered = all;
-        self.event_candidates = [all; 2];
+        self.event_registered = EVENT_SOURCES;
+        self.event_candidates = [EVENT_SOURCES; 2];
     }
 
     /// How far `core` is behind the devices' clocks: for that many cycles
@@ -357,10 +347,18 @@ impl Peripherals {
         self.event_candidates[0] |= bit;
         self.event_candidates[1] |= bit;
         for &core in cores {
-            self.cores[core].event = self.next_event(mem, core);
-            self.cores[core].kicked = true;
-            self.cores[core].dirty = true;
+            if self.in_pass {
+                self.pass_kicks |= 1 << core;
+            } else {
+                self.kick_core(mem, core);
+            }
         }
+    }
+
+    fn kick_core(&mut self, mem: &Memory, core: usize) {
+        self.cores[core].event = self.next_event(mem, core);
+        self.cores[core].kicked = true;
+        self.cores[core].dirty = true;
     }
 
     /// flexe `periph_next_event_hook`: the nearest device event in `core`'s
@@ -371,89 +369,108 @@ impl Peripherals {
         // asking each would drop it.
         let candidates = self.event_candidates[core] & self.event_registered;
         self.event_candidates[core] &= !(candidates & EVENTLESS);
-        let mut left = candidates & !EVENTLESS;
-        let ccount = self.cores[core].ccount;
-        let mut best: Option<(u32, u32)> = None;
-        // In EVENT_SOURCES order, which is the bits' order.
-        while left != 0 {
-            let source = EVENT_SOURCES[left.trailing_zeros() as usize];
-            left &= left - 1;
-            let bit = 1 << source as u32;
 
-            let event = self.source_next(mem, source, core);
-            if event == u32::MAX {
-                self.event_candidates[core] &= !bit;
-                continue;
-            }
-            let distance = event.wrapping_sub(ccount);
-            let distance = if (distance as i32) < 0 { 0 } else { distance };
-            if best.is_none_or(|(d, _)| distance < d) {
-                best = Some((distance, event));
-            }
-        }
-        best.map_or(u32::MAX, |(_, event)| event)
+        // In the bits' order, the first of equals winning.
+        let mut best = (u32::MAX, u32::MAX);
+        self.nearer(mem, EventSource::Timg, core, candidates, &mut best);
+        self.nearer(mem, EventSource::Lact, core, candidates, &mut best);
+        self.nearer(mem, EventSource::I2s, core, candidates, &mut best);
+        self.nearer(mem, EventSource::Deferred, core, candidates, &mut best);
+        best.1
     }
 
-    /// flexe `periph_event_hook`: run every candidate source's events (and
-    /// every continuous source's) on `core`'s behalf.
-    pub fn eval_events(&mut self, mem: &mut Memory, core: usize) {
-        let registered = self.event_registered;
-        let candidates = self.event_candidates[core] & registered;
-        // On the PRO CPU, MCPWM's kick follows LEDC's with nothing between
-        // (PCNT's eval does nothing), and recomputes the same next events
-        // over LEDC's candidate too: LEDC's own recomputation is lost, so
-        // only its candidate bits are set.
-        let mcpwm = 1 << EventSource::Mcpwm as u32;
-        let redone = core == 0 && registered & mcpwm != 0;
-        for &source in EVENT_SOURCES {
-            let bit = 1 << source as u32;
-            if candidates & bit != 0 || (source_is_continuous(source) && registered & bit != 0) {
-                if matches!(source, EventSource::Ledc) && redone {
-                    self.event_candidates[0] |= bit;
-                    self.event_candidates[1] |= bit;
-                    continue;
-                }
-                self.source_eval(mem, source, core);
-            }
+    /// Have `best`, a distance and the event there, be the next event of
+    /// `source` if that is a candidate and nearer.
+    #[inline(always)]
+    fn nearer(
+        &mut self,
+        mem: &Memory,
+        source: EventSource,
+        core: usize,
+        candidates: u32,
+        best: &mut (u32, u32),
+    ) {
+        let bit = 1 << source as u32;
+        if candidates & bit == 0 {
+            return;
         }
-    }
-
-    fn source_next(&mut self, mem: &Memory, source: EventSource, core: usize) -> u32 {
-        match source {
+        let event = match source {
             EventSource::Timg => self.timg_next_fire(mem, core),
             EventSource::Lact => self.lact_next_fire(mem, core),
             EventSource::I2s => self.i2s_next_fire(core),
             EventSource::Ledc | EventSource::Pcnt | EventSource::Mcpwm => u32::MAX,
             EventSource::Deferred => self.deferred_next_fire(core),
+        };
+        if event == u32::MAX {
+            self.event_candidates[core] &= !bit;
+            return;
+        }
+        let distance = event.wrapping_sub(self.cores[core].ccount);
+        let distance = if (distance as i32) < 0 { 0 } else { distance };
+        if distance < best.0 {
+            *best = (distance, event);
         }
     }
 
-    fn source_eval(&mut self, mem: &mut Memory, source: EventSource, core: usize) {
-        match source {
-            // Unconfigured: only the kick that ends each pass (MCPWM's
-            // runs for the PRO CPU alone).
-            EventSource::Ledc => self.kick(mem, source),
-            // Never a candidate at a pass: every kick drops it at once.
-            EventSource::Pcnt => {}
-            EventSource::Mcpwm => {
-                if core == 0 {
-                    self.kick(mem, source);
-                }
+    /// flexe `periph_event_hook`: run every candidate source's events (and
+    /// every continuous source's) on `core`'s behalf. Returns whether that
+    /// recomputed the core's own next event.
+    ///
+    /// Time stands still for a pass, and a source kicks when its events
+    /// change. So of all that its kicks recompute, only what comes last
+    /// matters, and that is what they would find at the end.
+    pub fn eval_events(&mut self, mem: &mut Memory, core: usize) -> bool {
+        self.in_pass = true;
+        self.pass_kicks = 0;
+        self.eval_sources(mem, core);
+        self.in_pass = false;
+        for core in 0..2 {
+            if self.pass_kicks & 1 << core != 0 {
+                self.kick_core(mem, core);
             }
-            EventSource::Timg => self.timg_eval_events(mem),
-            EventSource::Lact => self.lact_eval_events(mem),
-            EventSource::I2s => self.i2s_eval_events(mem),
-            EventSource::Deferred => self.deferred_eval_events(mem),
+        }
+        self.pass_kicks & 1 << core != 0
+    }
+
+    /// The candidates in the bits' order, and among them the continuous
+    /// sources (LACT, LEDC and MCPWM), due or not.
+    fn eval_sources(&mut self, mem: &mut Memory, core: usize) {
+        let registered = self.event_registered;
+        let candidates = self.event_candidates[core] & registered;
+        let has = |set: u32, source: EventSource| set & 1 << source as u32 != 0;
+
+        if has(candidates, EventSource::Timg) {
+            self.timg_eval_events(mem);
+        }
+        if has(registered, EventSource::Lact) {
+            self.lact_eval_events(mem);
+        }
+        if has(candidates, EventSource::I2s) {
+            self.i2s_eval_events(mem);
+        }
+
+        // Unconfigured, LEDC and MCPWM only kick at the end of each pass,
+        // MCPWM for the PRO CPU alone. Its kick there follows LEDC's with
+        // nothing between (PCNT's evaluation does nothing), and recomputes
+        // the same next events over LEDC's candidate too: LEDC's own
+        // recomputation is lost, so only its candidate bits are set.
+        let mcpwm = core == 0 && has(registered, EventSource::Mcpwm);
+        if has(registered, EventSource::Ledc) {
+            if mcpwm {
+                let bit = 1 << EventSource::Ledc as u32;
+                self.event_candidates[0] |= bit;
+                self.event_candidates[1] |= bit;
+            } else {
+                self.kick(mem, EventSource::Ledc);
+            }
+        }
+        if mcpwm {
+            self.kick(mem, EventSource::Mcpwm);
+        }
+        if has(candidates, EventSource::Deferred) {
+            self.deferred_eval_events(mem);
         }
     }
-}
-
-/// Sources evaluated at every event pass, due or not.
-fn source_is_continuous(source: EventSource) -> bool {
-    matches!(
-        source,
-        EventSource::Lact | EventSource::Ledc | EventSource::Mcpwm
-    )
 }
 
 const EFUSE_BASE: u32 = 0x3FF5_A000;
