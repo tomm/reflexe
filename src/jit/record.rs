@@ -30,7 +30,9 @@ pub struct Recording {
 /// it cannot be told.
 fn target(cpu: &Cpu, insn: &Insn) -> Option<u32> {
     match insn.op {
-        Op::Branch(_, target) | Op::Jump(target) | Op::Call(_, target) => Some(target),
+        Op::Branch(_, target) | Op::Loop(_, _, target) | Op::Jump(target) | Op::Call(_, target) => {
+            Some(target)
+        }
         Op::JumpReg(s) | Op::CallReg(_, s) => Some(cpu.a(s as u32)),
         Op::Retw if insn.size > 0 => Some((cpu.a(0) & 0x3FFF_FFFF) | (insn.fall() & 0xC000_0000)),
         Op::Native(_) => Some((cpu.a(insn.size as u32 * 4) & 0x3FFF_FFFF) | 0x4000_0000),
@@ -64,6 +66,8 @@ pub fn record<H: PcHook>(
     };
     let head = cpu.pc;
     let mut on = true;
+    let mut rotated = false;
+    let mut loops = false;
 
     while r.insns.len() < MAX_TRACE {
         if !on {
@@ -75,6 +79,12 @@ pub fn record<H: PcHook>(
             break;
         }
         let hook = cpu.pc_written && hooks.may_hook(pc);
+
+        // Past a ROTW, the trace runs an instruction again itself after an
+        // overflow, which is an arrival that a hook would see.
+        if rotated && hooks.may_hook(pc) {
+            break;
+        }
         let insn = match hooks.native(pc) {
             Some(stub) if hook => Some(Insn {
                 pc,
@@ -85,6 +95,7 @@ pub fn record<H: PcHook>(
                 into: None,
                 reach: Reach::Near,
                 size: ps::callinc(cpu.ps) as u8,
+                lbeg: None,
             }),
             _ if hook => None,
             _ => insn_at(cpu, bus),
@@ -96,6 +107,7 @@ pub fn record<H: PcHook>(
         // An instruction that faults into a window vector runs again after
         // it. The trace has only the second try.
         let target = target(cpu, &insn);
+        let (lcount, lbeg) = (cpu.lcount, insn.loops_to(cpu));
         let faults = !ps::excm(cpu.ps);
         on = dispatch_on(cpu, bus, hooks, room, &mut r.ran);
         if faults && in_window_vector(cpu, pc) {
@@ -113,7 +125,11 @@ pub fn record<H: PcHook>(
         }
 
         let fell = cpu.pc == insn.fall() && !cpu.pc_written;
-        let went = cpu.pc_written && Some(cpu.pc) == target;
+        let back = lcount > 0 && lbeg == Some(cpu.pc) && cpu.pc_written;
+        let went = back || cpu.pc_written && Some(cpu.pc) == target;
+        if fell || back {
+            insn.lbeg = lbeg;
+        }
         if went {
             insn.into = Some(cpu.pc);
         }
@@ -124,13 +140,20 @@ pub fn record<H: PcHook>(
             r.cut = cpu.pc_written && ps::excm(cpu.ps) && !matches!(insn.op, Op::Helper(_));
             break;
         }
-        if matches!(insn.op, Op::Helper(true)) {
+        if matches!(insn.op, Op::Helper(true) | Op::Rfe) {
+            break;
+        }
+
+        // The end of a loop begun in the trace that it cannot see to.
+        rotated |= matches!(insn.op, Op::Rotw(_));
+        loops |= matches!(insn.op, Op::Loop(..));
+        if loops && fell && insn.lbeg.is_none() && cpu.lend == insn.fall() {
             break;
         }
 
         // Back round a loop: that is where the trace ends, and where the
         // next one begins.
-        let looped = matches!(insn.op, Op::Branch(..) | Op::Jump(_)) && went;
+        let looped = back || matches!(insn.op, Op::Branch(..) | Op::Jump(_)) && went;
         if cpu.pc == head || looped && r.insns.iter().any(|i| i.pc == cpu.pc) {
             break;
         }

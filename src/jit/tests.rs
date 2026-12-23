@@ -107,6 +107,18 @@ fn random_insn(rng: &mut Rng, mem_base: u32) -> (u32, u32) {
                 3,
             )
         }
+        // ROTW, L32E and S32E off the data pointer, RUR, WUR.
+        21 => {
+            let user = [231, 232, 234, 236, 5][rng.below(5) as usize];
+            let w = match rng.below(5) {
+                0 => rrr(4, 0, 8, 0, t),
+                1 => rrr(0, 9, r, mem_base, if t == mem_base { 2 } else { t }),
+                2 => rrr(4, 9, r, mem_base, t),
+                3 => rrr(14, 3, r, user >> 4, user & 15),
+                _ => rrr(15, 3, user >> 4, user & 15, t),
+            };
+            (w, 3)
+        }
         // Anything at all: helpers, FP, MAC16, special registers.
         _ => {
             let w = rng.next() as u32 & 0xFF_FFFF;
@@ -117,9 +129,10 @@ fn random_insn(rng: &mut Rng, mem_base: u32) -> (u32, u32) {
 
 /// A random terminator: a branch, jump, call or return.
 fn random_end(rng: &mut Rng) -> (u32, u32) {
-    match rng.below(6) {
+    match rng.below(7) {
         0 => return (0x00_0090, 3), // RETW
         1 => return (0xF01D, 2),    // RETW.N
+        2 => return (0x00_3000, 3), // RFE
         _ => {}
     }
     let w = match rng.below(4) {
@@ -405,13 +418,13 @@ fn helper_setting_lend_ends_the_trace() {
 }
 
 fn helper_setting_lend(lend: u32) {
-    // WSR.LEND a2; ADDI a3, a3, 1; ADDI a3, a3, 1.
+    // XSR.LEND a2; ADDI a3, a3, 1; ADDI a3, a3, 1.
     let mut code = Vec::new();
-    for w in [0x13_0120u32, 0x01_C332, 0x01_C332] {
+    for w in [0x61_0120u32, 0x01_C332, 0x01_C332] {
         code.extend_from_slice(&w.to_le_bytes()[..3]);
     }
 
-    // Recorded with LEND set elsewhere, the trace goes on past the WSR.
+    // Recorded with LEND set elsewhere, the trace goes on past the XSR.
     let mut jit = Jit::new(&JitConfig::in_line()).unwrap();
     jit.threshold = 1;
     let mut machines = [(); 3].map(|_| machine(7, &code));
@@ -584,6 +597,13 @@ fn retw_updates_the_chain_guard() {
     jit.threshold = 1;
     let mut machines = [machine(14, &code), machine(14, &code)];
     for m in &mut machines {
+        // Window overflow vectors of just RFWO.
+        for vector in [0x000, 0x080, 0x100] {
+            m.bus
+                .mem
+                .load(VECBASE + vector, &[0x00, 0x34, 0x00])
+                .unwrap();
+        }
         let cpu = &mut m.cpu;
         cpu.pc = c;
         cpu.ar = [DRAM + 0x400; 64];
@@ -600,15 +620,21 @@ fn retw_updates_the_chain_guard() {
     jit.sync_all(&mut jit_m.bus);
 
     // Each round: interpret both up to and through the ENTRY, then run the
-    // JIT. In the last round, window 1 goes live first.
-    for round in 0..8 {
+    // JIT. From round 7, window 1 goes live first: the trace through the
+    // RETW hands it to the stub, whose dynamic exit misses the first time
+    // and then chains.
+    let mut chained = 0;
+    for round in 0..16 {
         for m in [&mut *interp_m, &mut *jit_m] {
-            while m.cpu.pc != f {
+            for _ in 0..100 {
+                if m.cpu.pc == f {
+                    break;
+                }
                 interp::step_dispatch(&mut m.cpu, &mut m.bus, &mut NoHooks);
             }
             interp::step_dispatch(&mut m.cpu, &mut m.bus, &mut NoHooks);
             assert_eq!(m.cpu.windowbase, 2, "round {round}: ENTRY did not rotate");
-            if round == 7 {
+            if round >= 7 {
                 m.cpu.windowstart |= 1 << 1;
                 m.cpu.window_hazard_refresh();
             }
@@ -619,8 +645,10 @@ fn retw_updates_the_chain_guard() {
 
         // From the RETW; and, until the RETW chains, from the return block
         // too, so that it is compiled for the RETW to link to.
-        let mut from = f + 3;
-        while jit_m.cpu.pc == from {
+        for from in [f + 3, c + 3] {
+            if jit_m.cpu.pc != from {
+                break;
+            }
             let k = jit.run(&mut jit_m.cpu, &mut jit_m.bus, &mut NoHooks, 1000);
             let steps = if k == 0 {
                 interp::step_dispatch(&mut jit_m.cpu, &mut jit_m.bus, &mut NoHooks);
@@ -632,9 +660,11 @@ fn retw_updates_the_chain_guard() {
                 interp::step_dispatch(&mut interp_m.cpu, &mut interp_m.bus, &mut NoHooks);
             }
             assert_eq!(full_state(interp_m), full_state(jit_m), "round {round}");
-            from = c + 3;
+            let faulted = jit_m.cpu.pc == VECBASE + 0x100;
+            chained += (from == f + 3 && k == 2 && faulted) as u32;
         }
     }
+    assert!(chained >= 5, "{chained} faults chained to from the RETW");
 }
 
 /// A loop calling `_xtos_set_intlevel` (as a ROM stub at S) with each
@@ -794,6 +824,12 @@ fn window_traps_case(interrupts: bool) {
                 if interrupts && m.cpu.ps & ps::EXCM == 0 {
                     m.cpu.ccompare[0] = at;
                 }
+            }
+        }
+        if interrupts && rng.below(16) == 0 && jit_m.cpu.ps & ps::EXCM == 0 {
+            // Pending with no check asked for: the next RFWO or RFWU does.
+            for m in [&mut *jit_m, &mut *interp_m] {
+                m.cpu.interrupt |= 1 << 6;
             }
         }
         let room = 1 + rng.below(24);
@@ -990,7 +1026,7 @@ fn blocks_stop_before_a_timer_inside_them() {
                 interp::step_dispatch(&mut jit_m.cpu, &mut jit_m.bus, &mut NoHooks);
                 1
             } else {
-                stopped += (k as usize % 21 != 0 && k < 21) as u32;
+                stopped += (!(k as usize).is_multiple_of(21) && k < 21) as u32;
                 k
             };
             for _ in 0..steps {
@@ -1243,7 +1279,7 @@ impl Program {
         let small = self.rng.below(16) * 4;
         let load = |t: u32, s: u32, imm: u32, r: u32| imm << 16 | r << 12 | s << 8 | t << 4 | 2;
         let sr = |op2: u32, n: u32, t: u32| op2 << 20 | 3 << 16 | n << 8 | t << 4;
-        match self.rng.below(20) {
+        match self.rng.below(26) {
             // ALU, ADDI, EXTUI.
             0..=2 => {
                 let op2 = [1, 2, 3, 8, 9, 10, 11, 12, 15][self.rng.below(9) as usize];
@@ -1338,6 +1374,89 @@ impl Program {
                 let w = over << 16 | 8 << 12 | d << 8 | 0x76;
                 self.code[at..at + 3].copy_from_slice(&w.to_le_bytes()[..3]);
             }
+            // One of any kind, perhaps skipped, with anything inside.
+            20 if depth == 0 => {
+                let kind = 8 + self.rng.below(3);
+                let count = match self.rng.below(5) {
+                    0 if kind != 8 => 0,
+                    1 if kind == 10 => 0xFFF,
+                    n => 1 + n,
+                };
+                self.put(
+                    (count & 0xFF) << 16 | 0xA << 12 | (count >> 8) << 8 | d << 4 | 2,
+                    3,
+                );
+                let at = self.code.len();
+                self.put(0, 3);
+                for _ in 0..1 + self.rng.below(3) {
+                    self.statement(me, 1);
+                }
+                let over = (self.code.len() - at) as u32 - 4;
+                let w = if over < 256 {
+                    over << 16 | kind << 12 | d << 8 | 0x76
+                } else {
+                    0x00_20F0
+                };
+                self.code[at..at + 3].copy_from_slice(&w.to_le_bytes()[..3]);
+            }
+            // Registers an interrupt saves and restores, or takes changed.
+            21 => {
+                let n = [16, 17, 32, 35, 4, 224, 3, 0, 1, 2, 194, 244, 192, 209];
+                let n = n[self.rng.below(14) as usize];
+                self.put(sr(0, n, d), 3);
+                if n > 2 && self.rng.below(2) == 0 {
+                    self.put(load(d, d, imm8, 0xC), 3);
+                }
+                self.put(sr(1, n, d), 3);
+                let user = [231, 232, 234, 236][self.rng.below(4) as usize];
+                self.put(14 << 20 | 3 << 16 | s << 12 | user << 4, 3);
+                self.put(15 << 20 | 3 << 16 | user << 8 | t << 4, 3);
+            }
+            // L32E and S32E.
+            22 => {
+                self.l32r(d, FUNCTIONS + 2);
+                let t = if t == d { 2 + (d - 1) % 6 } else { t };
+                let op2 = 4 * self.rng.below(2);
+                let r = self.rng.below(16);
+                self.put(op2 << 20 | 9 << 16 | r << 12 | d << 8 | t << 4, 3);
+            }
+            // Every other window spilled, as an interrupt has it.
+            23 => {
+                for turn in [3, 3, 3, 3, 4] {
+                    self.put(0x10_CCC0, 3);
+                    self.put(0x40_8000 | turn << 4, 3);
+                }
+            }
+            // A look around from other windows.
+            24 => {
+                let turn = 1 + self.rng.below(7);
+                self.put(0x40_8000 | turn << 4, 3);
+                for _ in 0..1 + self.rng.below(3) {
+                    let r = self.rng.below(16);
+                    self.put(1 << 20 | r << 12 | r << 8 | r << 4, 3);
+                }
+                self.put(0x40_8000 | (16 - turn) << 4, 3);
+            }
+            // PS with EXCM or WOE the other way for a while.
+            25 => {
+                // No window in reach to spill, as none would be checked.
+                self.put(0x10_CCC0, 3);
+                self.put(sr(0, 230, 2), 3);
+                if self.rng.below(2) == 0 {
+                    self.put(load(3, 0, 16, 0xA), 3);
+                } else {
+                    // MOVI.N a3, 1; SLLI a3, a3, 18.
+                    self.put(0x130C, 2);
+                    self.put(1 << 16 | 3 << 12 | 3 << 8 | (32 - 18) << 4, 3);
+                }
+                self.put(3 << 20 | 3 << 12 | 3 << 8 | 2 << 4, 3);
+                self.put(sr(1, 230, 3), 3);
+                for _ in 0..self.rng.below(4) {
+                    let r = 4 + self.rng.below(4);
+                    self.put(load(r, r, imm8, 0xC), 3);
+                }
+                self.put(sr(1, 230, 2), 3);
+            }
             // A call to a later function, by name or by pointer.
             _ if me + 1 < FUNCTIONS => {
                 let n = [2, 2, 2, 1, 3][self.rng.below(5) as usize];
@@ -1362,7 +1481,8 @@ impl Program {
         for me in 0..FUNCTIONS {
             p.code.resize((me * SPACE) as usize, 0);
             if me > 0 {
-                let frame = 4 + p.rng.below(4) * 2;
+                // Room for the save area of a caller by CALL12.
+                let frame = 6 + p.rng.below(4) * 2;
                 p.put(frame << 12 | 1 << 8 | 0x36, 3);
             } else {
                 // The main loop counts in a7, which its calls do not touch.
@@ -1403,7 +1523,7 @@ impl Program {
         }
         // The stack, holding pointers into itself.
         for i in 0..0x400 {
-            m.bus.mem.ram_write32(DRAM + 0x4000 + i * 4, DRAM + 0x4800);
+            m.bus.mem.ram_write32(DRAM + 0x4000 + i * 4, DRAM + 0x4040);
         }
 
         let cpu = &mut m.cpu;
@@ -1627,4 +1747,283 @@ fn far_offsets_are_looked_up_afresh() {
     run_both(&mut jit, interp_m, jit_m, 8, 50);
     assert!(jit.stats.instructions > 0, "nothing translated");
     assert_eq!(jit_m.cpu.ar[4], 0x0403_0201);
+}
+
+/// Two cores taking turns on one bus, each with a device timer and a compare
+/// whose interrupts it counts and times: event passes foreseen to change
+/// nothing are passed over in `run_accel`, and every other one comes where
+/// single dispatches, which make them all, have it.
+#[test]
+fn skipped_event_passes_change_nothing() {
+    // WSR.WINDOWSTART a0, for the next access past a3 to fault;
+    // ADDI.N a2, a2, 1; ADD.N a3, a3, a2; S32I.N a3, a8, 0;
+    // L32I.N a9, a8, 4; ADD.N a9, a9, a3; S32I.N a9, a8, 4;
+    // EXTUI a7, a2, 0, 6; BNEZ a7, BASE; L32I a9, a13, 4; J BASE.
+    let code = [
+        0x00, 0x49, 0x13, 0x1B, 0x22, 0x2A, 0x33, 0x39, 0x08, 0x98, 0x18, 0x3A, 0x99, 0x99, 0x18,
+        0x20, 0x70, 0x54, 0x56, 0xA7, 0xFE, 0x92, 0x2D, 0x01, 0x06, 0xF9, 0xFF,
+    ];
+    // RSR.CCOUNT a4; ADD.N a5, a5, a4; SLLI a5, a5, 1; ADDI.N a10, a10, 1;
+    // S32I.N a12, a11, 0; S32I.N a14, a13, 0; ADD a6, a4, a15;
+    // WSR.CCOMPARE0 a6; RFE.
+    let handler = [
+        0x40, 0xEA, 0x03, 0x4A, 0x55, 0xF0, 0x55, 0x11, 0x1B, 0xAA, 0xC9, 0x0B, 0xE9, 0x0D, 0xF0,
+        0x64, 0x80, 0x60, 0xF0, 0x13, 0x00, 0x30, 0x00,
+    ];
+    const TIMG0: u32 = 0x3FF5_F000;
+    const DPORT: u32 = 0x3FF0_0000;
+    const TIMER_LINES: [u32; 2] = [2, 3];
+    // Enabled, counting up, reloading, divided by 2, level interrupt, alarm.
+    const TIMER_CONFIG: u32 = 0b111 << 29 | 2 << 13 | 1 << 11 | 1 << 10;
+
+    let new = |seed: u64| {
+        let mut rng = Rng(seed);
+        let Machine { cpu, mut bus } = quiet(seed, &code);
+        bus.mem
+            .load(VECBASE + crate::cpu::vecofs::KERNEL_EXC, &handler)
+            .unwrap();
+        // Window overflow vectors of just RFWO.
+        for vector in [0x000, 0x080, 0x100] {
+            bus.mem.load(VECBASE + vector, &[0x00, 0x34, 0x00]).unwrap();
+        }
+        let start = rng.below(1 << 30);
+        bus.periph.attach([start; 2]);
+
+        let mut cpus = [0, 1].map(|core| {
+            let mut c = cpu.clone();
+            c.core_id = core;
+            c.prid = [0xCDCD, 0xABAB][core as usize];
+            c.ccount = start;
+            c.intenable = 1 << 6 | 1 << TIMER_LINES[core as usize];
+            c.ar[0] = 0b11;
+            c.ar[8] = DRAM + 0x100 * (core + 1);
+            c.ar[11] = TIMG0 + 0xA4;
+            c.ar[12] = 1 << core;
+            c.ar[13] = TIMG0 + 0x24 * core;
+            c.ar[14] = TIMER_CONFIG;
+            c.ar[15] = 500 + rng.below(20_000);
+            c
+        });
+
+        // The timer group's clock, which starts off.
+        let clock = crate::periph::dport::TIMG0_MODULE_BIT;
+        assert!(bus.periph.write(&mut bus.mem, DPORT + 0xC0, clock, 4));
+        for core in 0..2u32 {
+            let map = DPORT + [0x104, 0x218][core as usize] + (14 + core) * 4;
+            let timer = TIMG0 + 0x24 * core;
+            let alarm = 20 + rng.below(300);
+            for (addr, v) in [
+                (map, TIMER_LINES[core as usize]),
+                (TIMG0 + 0x98, 3),
+                (timer + 0x10, alarm),
+                (timer, TIMER_CONFIG),
+            ] {
+                assert!(bus.periph.write(&mut bus.mem, addr, v, 4));
+            }
+        }
+        for c in &mut cpus {
+            interp::recompute_next_timer(c, &mut bus);
+            assert_ne!(c.next_timer_event, u32::MAX, "no device timer runs");
+        }
+        (cpus, bus)
+    };
+
+    let mut overdue = 0;
+    for case in 0..40u64 {
+        let seed = 0x9E37_79B9_7F4A_7C15 ^ (case * 0x1_0001);
+        let mut rng = Rng(seed ^ 0x3333);
+        let mut jit = Jit::new(&JitConfig::in_line()).unwrap();
+        jit.threshold = 3;
+        let mut single = new(seed);
+        let mut plain = new(seed);
+        let mut jitted = new(seed);
+        jit.sync_all(&mut jitted.1);
+
+        for round in 0..600 {
+            let core = round & 1;
+            let most = [50, 1000, 20_000][rng.below(3) as usize];
+            let mut room = 1 + rng.below(most) as i32;
+            let (cpus, bus) = &mut single;
+
+            // Often to where an event is due: a window fault there leaves
+            // it overdue, as its dispatch does not look at the timers.
+            let c = &cpus[core];
+            let due = c.next_timer_event.wrapping_sub(c.ccount) as i32;
+            if rng.below(2) == 0 && (1..50_000).contains(&due) {
+                room = due;
+            }
+            for _ in 0..room {
+                let r = interp::step_dispatch(&mut cpus[core], bus, &mut NoHooks);
+                assert_eq!(r, 0, "case {case} round {round}");
+            }
+            let c = &cpus[core];
+            overdue += (c.next_timer_event.wrapping_sub(c.ccount) as i32 <= 0) as u32;
+
+            let (cpus, bus) = &mut plain;
+            let ran = interp::run(&mut cpus[core], bus, &mut NoHooks, room);
+            assert_eq!(ran, room, "case {case} round {round}");
+            let (cpus, bus) = &mut jitted;
+            let ran = interp::run_accel(&mut cpus[core], bus, &mut NoHooks, &mut jit, room);
+            assert_eq!(ran, room, "case {case} round {round}, JIT");
+
+            let state = |(cpus, bus): &([Cpu; 2], Bus)| {
+                let c = &cpus[core];
+                let p = &bus.periph;
+                format!(
+                    "ccount {:#x} pc {:#x} ps {:#x} ws {:#x} epc {:#x} intr {:#x} next {:#x} \
+                     ar {:x?} lines {:x?} clocks {:?}",
+                    c.ccount,
+                    c.pc,
+                    c.ps,
+                    c.windowstart,
+                    c.epc[0],
+                    c.interrupt,
+                    c.next_timer_event,
+                    &c.ar[..16],
+                    p.cores.each_ref().map(|link| link.lines),
+                    [&p.event_clock, &p.timg_clock].map(|c| c.peek(p.ccounts())),
+                )
+            };
+            let want = state(&single);
+            assert_eq!(want, state(&plain), "case {case} round {round}: {room}");
+            assert_eq!(
+                want,
+                state(&jitted),
+                "case {case} round {round}: {room}, JIT"
+            );
+        }
+        for c in &single.0 {
+            assert!(c.ar[10] > 100, "case {case}: only {} interrupts", c.ar[10]);
+        }
+        assert!(jit.stats.instructions > 0, "nothing translated");
+    }
+    assert!(
+        overdue > 100,
+        "only {overdue} batches left an event overdue"
+    );
+}
+
+/// Warm `jit` up on one machine, then run what it compiled on another and
+/// compare that with single dispatches on a third. Returns the instructions
+/// the first run made.
+fn run_warm(jit: &mut Jit, machines: &mut [Machine; 3], rounds: u32) -> u32 {
+    let [warm, interp_m, jit_m] = machines;
+    jit.sync_all(&mut warm.bus);
+    for _ in 0..4 {
+        if jit.run(&mut warm.cpu, &mut warm.bus, &mut NoHooks, 100) == 0 {
+            interp::step_dispatch(&mut warm.cpu, &mut warm.bus, &mut NoHooks);
+        }
+    }
+
+    jit.mark_code_in(&mut jit_m.bus);
+    let k = jit.run(&mut jit_m.cpu, &mut jit_m.bus, &mut NoHooks, 100);
+    for _ in 0..k {
+        interp::step_dispatch(&mut interp_m.cpu, &mut interp_m.bus, &mut NoHooks);
+    }
+    assert_eq!(full_state(interp_m), full_state(jit_m), "after {k}");
+    run_both(jit, interp_m, jit_m, rounds, 100);
+    k
+}
+
+/// A device store that raises an interrupt line, in a trace recorded when it
+/// did not: the interrupt comes right after it, unless PS masks it.
+#[test]
+fn stores_that_raise_interrupts_end_the_trace() {
+    // S32I a12, a11, 0; ADDI a3, a3, 1 (six times); J BASE.
+    let mut code = vec![0xC2, 0x6B, 0x00];
+    for _ in 0..6 {
+        code.extend_from_slice(&[0x32, 0xC3, 0x01]);
+    }
+    let j = 6 | (BASE.wrapping_sub(BASE + 21 + 4) & 0x3FFFF) << 6;
+    code.extend_from_slice(&j.to_le_bytes()[..3]);
+
+    const DPORT: u32 = 0x3FF0_0000;
+    for masked in [false, true] {
+        let mut jit = Jit::new(&JitConfig::in_line()).unwrap();
+        jit.threshold = 1;
+        let mut machines = [(); 3].map(|_| quiet(20, &code));
+        for (i, m) in machines.iter_mut().enumerate() {
+            // DPORT_CPU_INTR_FROM_CPU_0 to line 2; the handler is J to itself.
+            let map = DPORT + 0x104 + 24 * 4;
+            assert!(m.bus.periph.write(&mut m.bus.mem, map, 2, 4));
+            let handler = VECBASE + crate::cpu::vecofs::KERNEL_EXC;
+            m.bus.mem.load(handler, &[0x06, 0xFF, 0xFF]).unwrap();
+
+            let c = &mut m.cpu;
+            c.core_id = 0;
+            c.prid = 0xCDCD;
+            c.irq_check = false;
+            c.intenable = 1 << 2;
+            c.ps |= masked as u32;
+            c.ar[11] = DPORT + 0xDC;
+            c.ar[12] = (i > 0) as u32;
+        }
+
+        let k = run_warm(&mut jit, &mut machines, 4);
+        assert_eq!(k == 1, !masked, "{k} instructions, masked: {masked}");
+        let c = &machines[2].cpu;
+        assert_ne!(c.interrupt & 1 << 2, 0, "no interrupt");
+        assert_eq!(c.epc[0] == BASE + 3, !masked);
+    }
+}
+
+/// A trace recorded round a loop, run where the active loop is another: one
+/// that ends elsewhere, or begins elsewhere, or none.
+#[test]
+fn loop_ends_are_the_active_loops() {
+    // ADDI a3, a3, 1 (four times), where the loop ends; ADDI a4, a4, 1;
+    // J BASE.
+    let mut code = [0x32, 0xC3, 0x01].repeat(4);
+    code.extend_from_slice(&[0x42, 0xC4, 0x01]);
+    let j = 6 | (BASE.wrapping_sub(BASE + 15 + 4) & 0x3FFFF) << 6;
+    code.extend_from_slice(&j.to_le_bytes()[..3]);
+
+    let end = BASE + 12;
+    for (lbeg, lend, lcount) in [
+        (BASE, end, 5),
+        (BASE, BASE + 0x200, 5),
+        (BASE + 3, end, 5),
+        (BASE + 3, end, 1),
+        (BASE, end, 0),
+    ] {
+        let mut jit = Jit::new(&JitConfig::in_line()).unwrap();
+        jit.threshold = 1;
+        let mut machines = [(); 3].map(|_| quiet(21, &code));
+        for (i, m) in machines.iter_mut().enumerate() {
+            let c = &mut m.cpu;
+            (c.lbeg, c.lend, c.lcount) = if i == 0 {
+                (BASE, end, 1000)
+            } else {
+                (lbeg, lend, lcount)
+            };
+        }
+        let k = run_warm(&mut jit, &mut machines, 12);
+        assert!(k >= 4, "{lbeg:#x} {lend:#x} {lcount}: only {k} ran");
+    }
+}
+
+/// ROTW to a window that was live when the trace was recorded and need not
+/// be now, then ENTRY or RETW from there.
+#[test]
+fn rotw_may_come_to_a_dead_window() {
+    // ROTW 1; ADDI.N a3, a3, 1; then ENTRY a1, 32 or RETW.N.
+    let rotw = [0x10, 0x80, 0x40, 0x1B, 0x33];
+    for last in [&[0x36, 0x41, 0x00][..], &[0x1D, 0xF0]] {
+        let code = [&rotw[..], last].concat();
+        for live in 0..16 {
+            let mut jit = Jit::new(&JitConfig::in_line()).unwrap();
+            jit.threshold = 1;
+            let mut machines = [(); 3].map(|_| quiet(22, &code));
+            for (i, m) in machines.iter_mut().enumerate() {
+                let c = &mut m.cpu;
+                c.ps |= 1 << ps::CALLINC_SHIFT;
+                c.windowstart = if i == 0 { 0b11 } else { 1 | live << 1 };
+                // The a0 that RETW.N finds: back to window 0, at BASE.
+                c.ar[4] = 1 << 30 | BASE & 0x3FFF_FFFF;
+                c.window_hazard_refresh();
+            }
+            let k = run_warm(&mut jit, &mut machines, 0);
+            assert!(k > 0, "nothing ran, windows {live:#06b} live");
+        }
+    }
 }

@@ -115,6 +115,8 @@ pub fn link_sync(cpu: &mut Cpu, bus: &mut Bus) {
 fn link_apply(cpu: &mut Cpu, bus: &mut Bus) {
     let link = &mut bus.periph.cores[cpu.core_id as usize & 1];
     link.dirty = false;
+    link.skipping = false;
+    cpu.settle_event();
     let (raise, lower, check) = link.take_lines();
     cpu.interrupt = (cpu.interrupt & !lower) | raise;
     if check {
@@ -132,6 +134,7 @@ fn link_apply(cpu: &mut Cpu, bus: &mut Bus) {
 pub fn recompute_next_timer(cpu: &mut Cpu, bus: &mut Bus) {
     link_sync(cpu, bus);
     let device = bus.periph.next_event(&bus.mem, cpu.core_id as usize & 1);
+    cpu.skip_step = 0;
     cpu.next_timer_event = nearest_event(cpu, device);
     link_sync(cpu, bus);
 }
@@ -168,6 +171,7 @@ fn nearest_event(cpu: &Cpu, device: u32) -> u32 {
 /// the compare value, so overshooting never loses a tick).
 pub fn fire_timers(cpu: &mut Cpu, bus: &mut Bus) {
     let old = cpu.interrupt;
+    cpu.skip_step = 0;
     for (i, &line) in CCOMPARE_LINES.iter().enumerate() {
         let compare = cpu.ccompare[i];
         if compare != 0 && (cpu.ccount.wrapping_sub(compare) as i32) >= 0 {
@@ -183,6 +187,89 @@ pub fn fire_timers(cpu: &mut Cpu, bus: &mut Bus) {
     bus.periph
         .eval_events(&mut bus.mem, cpu.core_id as usize & 1);
     recompute_next_timer(cpu, bus);
+    if cpu.skip_events {
+        skip_idle_passes(cpu, bus);
+    }
+}
+
+/// Pass over the event passes to come that would change nothing.
+///
+/// Device deadlines are on a clock that follows whichever core is ahead,
+/// and an event is set as far ahead of this core as the deadline is of the
+/// clock. While this core lags the clock, the pass there finds the clock
+/// where it was, so nothing due, and sets the next one as far ahead again:
+/// hundreds in a row, where the lag is long and the deadline near. They are
+/// at every `step` cycles from here. The first that matters is the first to
+/// come after the lag is made up, or sooner a CCOMPARE's.
+///
+/// That holds until a device, an interrupt line or a compare changes, or the
+/// other core runs. Then [`Cpu::settle_event`] finds the pass that flexe
+/// would have next.
+#[inline(always)]
+fn skip_idle_passes(cpu: &mut Cpu, bus: &mut Bus) {
+    let core = cpu.core_id as usize & 1;
+    let step = cpu.next_timer_event.wrapping_sub(cpu.ccount);
+    if cpu.next_timer_event == u32::MAX || step as i32 <= 0 {
+        return;
+    }
+    let lag = bus.periph.clock_lag(core);
+    if lag >= step as u64 {
+        skip_passes(cpu, bus, cpu.ccount, step, lag);
+    }
+}
+
+/// [`skip_idle_passes`] at the start of a run, when the next pass is still
+/// to come. The other core has run since the last, so the clock and the
+/// deadline are not what they were then.
+#[inline(always)]
+fn foresee_idle_passes(cpu: &mut Cpu, bus: &mut Bus) {
+    let core = cpu.core_id as usize & 1;
+    let first = cpu.next_timer_event.wrapping_sub(cpu.ccount);
+    if cpu.next_timer_event == u32::MAX || first as i32 <= 0 {
+        return;
+    }
+    let lag = bus.periph.clock_lag(core);
+    if lag < first as u64 || bus.periph.cores[core ^ 1].overdue {
+        return;
+    }
+
+    // The core ahead has made every pass due up to the clock. So nothing is
+    // due there, which `next_event` might raise too soon; the first pass
+    // finds nothing either, and sets the next as far ahead as the deadline
+    // is of the clock.
+    let device = bus.periph.next_event(&bus.mem, core);
+    let step = device.wrapping_sub(cpu.ccount);
+    if device != u32::MAX && step as i32 > 0 {
+        skip_passes(cpu, bus, cpu.next_timer_event, step, lag - first as u64);
+    }
+}
+
+/// Pass over the passes that change nothing at every `step` cycles after
+/// `from`, where one did or will not, and the core lags the clock by `lag`.
+#[inline(always)]
+fn skip_passes(cpu: &mut Cpu, bus: &mut Bus, from: u32, step: u32, lag: u64) {
+    // A compare that is no later is what the event is.
+    let compare = CCOMPARE_LINES
+        .iter()
+        .zip(&cpu.ccompare)
+        .filter(|&(line, &compare)| compare != 0 && cpu.interrupt & (1 << line) == 0)
+        .map(|(_, compare)| compare.wrapping_sub(from) as u64)
+        .min()
+        .unwrap_or(u64::MAX);
+    if compare <= step as u64 {
+        return;
+    }
+
+    // CCOUNT must not wrap on the way: events are compared unwrapped.
+    let distance = ((lag / step as u64 + 1) * step as u64).min(compare);
+    let event = from as u64 + distance;
+    if event >= u32::MAX as u64 {
+        return;
+    }
+    cpu.skip_from = from;
+    cpu.skip_step = step;
+    cpu.next_timer_event = event as u32;
+    bus.periph.cores[cpu.core_id as usize & 1].skipping = true;
 }
 
 // ===== Special registers =====
@@ -225,7 +312,10 @@ pub fn sr_write(cpu: &mut Cpu, bus: &mut Bus, n: u32, val: u32) {
             cpu.interrupt |= val;
             cpu.request_irq_check();
         }
-        sr::INTCLEAR => cpu.interrupt &= !val,
+        sr::INTCLEAR => {
+            cpu.settle_event();
+            cpu.interrupt &= !val;
+        }
         sr::INTENABLE => {
             cpu.intenable = val;
             cpu.request_irq_check();
@@ -239,7 +329,10 @@ pub fn sr_write(cpu: &mut Cpu, bus: &mut Bus, n: u32, val: u32) {
         sr::VECBASE => cpu.vecbase = val,
         sr::EXCCAUSE => cpu.exccause = val,
         sr::DEBUGCAUSE => cpu.debugcause = val,
-        sr::CCOUNT => cpu.ccount = val,
+        sr::CCOUNT => {
+            cpu.settle_event();
+            cpu.ccount = val;
+        }
         sr::ICOUNT => cpu.icount = val,
         sr::ICOUNTLEVEL => cpu.icountlevel = val,
         sr::EXCVADDR => cpu.excvaddr = val,
@@ -434,6 +527,20 @@ pub(crate) fn retire(cpu: &mut Cpu, bus: &mut Bus) {
     }
 }
 
+/// Count a dispatch that ends without looking at the timers. An event pass
+/// due just then happens an instruction later, and the ones after it follow
+/// from there: too late for the passes foreseen ([`skip_idle_passes`]).
+#[inline(always)]
+pub(crate) fn count_unchecked(cpu: &mut Cpu) {
+    let next = cpu.ccount.wrapping_add(1);
+    if cpu.skip_step != 0 && cpu.flexe_event() == next {
+        cpu.next_timer_event = next;
+        cpu.skip_step = 0;
+    }
+    cpu.ccount = next;
+    cpu.cycle_count += 1;
+}
+
 /// One interpreter dispatch (flexe `xtensa_step_impl`). Returns
 /// [`STEP_STOP`] if the CPU stopped (exception, breakpoint, BREAK), 0 after
 /// an ordinary instruction, or a hook's instruction count when above 1.
@@ -522,8 +629,7 @@ fn dispatch<H: PcHook>(cpu: &mut Cpu, bus: &mut Bus, hooks: &mut H, span_room: u
     // An access to a4..a15 that reaches a live window faults into the
     // guest's overflow vector; the instruction re-executes after RFWO.
     if cpu.window_hazard != 0 && window::access_check(cpu, bus, insn, len) {
-        cpu.ccount = cpu.ccount.wrapping_add(1);
-        cpu.cycle_count += 1;
+        count_unchecked(cpu);
         return if cpu.exception { STEP_STOP } else { 0 };
     }
 
@@ -531,8 +637,7 @@ fn dispatch<H: PcHook>(cpu: &mut Cpu, bus: &mut Bus, hooks: &mut H, span_room: u
     let debug_break = exec::execute(cpu, bus, insn, len);
     if debug_break {
         // BREAK stops at its own boundary, before loops and interrupts.
-        cpu.ccount = cpu.ccount.wrapping_add(1);
-        cpu.cycle_count += 1;
+        count_unchecked(cpu);
         return STEP_STOP;
     }
 
@@ -701,6 +806,11 @@ pub fn run_accel<H: PcHook, A: Accel>(
 
     cpu.window_hazard_refresh();
     cpu.core_handoff = false;
+    cpu.skip_events = true;
+    if max_cycles > 0 {
+        link_sync(cpu, bus);
+        foresee_idle_passes(cpu, bus);
+    }
     let mut idle_total = 0;
     let mut exec_total = 0;
 
@@ -767,6 +877,14 @@ pub fn run_accel<H: PcHook, A: Accel>(
             break;
         }
     }
+
+    // The other core may move the clock before this one runs again.
+    cpu.skip_events = false;
+    cpu.settle_event();
+    let link = &mut bus.periph.cores[cpu.core_id as usize & 1];
+    link.skipping = false;
+    let event = cpu.next_timer_event;
+    link.overdue = event != u32::MAX && event.wrapping_sub(cpu.ccount) as i32 <= 0;
 
     cpu.insn_count += exec_total as u64;
     idle_total + exec_total

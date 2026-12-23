@@ -445,6 +445,38 @@ impl Memory {
         }
     }
 
+    /// `N` words at `addr`, if they are RAM within one page.
+    #[inline(always)]
+    pub fn ram_words<const N: usize>(&self, addr: u32) -> Option<[u32; N]> {
+        let h = self.host_range(addr, N * 4)?;
+        let words = self.arena[h..h + N * 4].as_chunks::<4>().0;
+        Some(std::array::from_fn(|i| u32::from_le_bytes(words[i])))
+    }
+
+    /// The arena offset of `count` words at `addr` (16 at most), if they are
+    /// RAM within one page and no translated code.
+    #[inline(always)]
+    pub fn plain_words(&self, addr: u32, count: usize) -> Option<usize> {
+        let h = self.host_range(addr, count * 4)?;
+        let (first, last) = (h >> CODE_LINE_SHIFT, (h + count * 4 - 1) >> CODE_LINE_SHIFT);
+        (self.code.lines[first] | self.code.lines[last] == 0).then_some(h)
+    }
+
+    /// Store words where [`Memory::plain_words`] found room for them.
+    #[inline(always)]
+    pub fn store_words(&mut self, h: usize, words: &[u32]) {
+        let to = self.arena[h..h + words.len() * 4].as_chunks_mut::<4>().0;
+        for (to, v) in to.iter_mut().zip(words) {
+            *to = v.to_le_bytes();
+        }
+    }
+
+    #[inline(always)]
+    fn host_range(&self, addr: u32, len: usize) -> Option<usize> {
+        let in_page = (addr & 0xFFF) as usize + len <= PAGE_SIZE as usize;
+        if in_page { self.host(addr) } else { None }
+    }
+
     // ===== Code coherence =====
 
     /// Note a write of `len` bytes at arena offset `h`, if it reaches code.
@@ -494,6 +526,17 @@ impl Memory {
             at = at.wrapping_add(in_page);
             left -= in_page;
         }
+    }
+
+    /// The `len` bytes at `addr`, if they are mapped side by side: at most a
+    /// page of them, so within two pages.
+    pub fn bytes(&self, addr: u32, len: u32) -> Option<&[u8]> {
+        if len == 0 || len > PAGE_SIZE {
+            return None;
+        }
+        let h = self.host(addr)?;
+        let last = self.host(addr.checked_add(len - 1)?)?;
+        (last == h + len as usize - 1).then(|| &self.arena[h..=last])
     }
 
     /// The arena offset of a mapped guest address.
@@ -768,6 +811,36 @@ mod tests {
         assert_eq!(mem.ram_read8(0x3FFE_0000), Some(0xDD));
         assert_eq!(mem.ram_read16(0x3FFE_0002), Some(0xAABB));
         assert_eq!(mem.ram_read32(0x3FF4_0000), None);
+    }
+
+    #[test]
+    fn bytes_are_those_side_by_side() {
+        let mut mem = Memory::new(0).unwrap();
+        for i in 0..0x800 {
+            mem.ram_write32(0x3FFB_0000 + i * 4, i * 0x0101_0101);
+        }
+
+        let mut copy = Vec::new();
+        for (addr, len) in [(0x3FFB_0000, 4096), (0x3FFB_0FF0, 64), (0x3FFB_0801, 4095)] {
+            mem.read_into(addr, len, &mut copy);
+            assert_eq!(mem.bytes(addr, len), Some(&copy[..]), "{addr:#x}");
+        }
+
+        // Pages that follow each other here but not in the backing.
+        for (page, backing) in [(0, 0x5000), (1, 0x7000), (2, 0x6000)] {
+            let at = 0x3FFB_0000 + page * 0x1000;
+            mem.map_backing_range(at, Backing::Sram, backing, 0x1000)
+                .unwrap();
+            assert_eq!(mem.bytes(at, 4096).map(<[u8]>::len), Some(4096));
+        }
+        assert_eq!(mem.bytes(0x3FFB_0FF0, 32), None, "apart");
+        assert_eq!(mem.bytes(0x3FFB_1FF0, 32), None, "the other way round");
+
+        assert_eq!(mem.bytes(0x3FFB_0000, 0), None);
+        assert_eq!(mem.bytes(0x3FFB_0000, 4097), None);
+        assert_eq!(mem.bytes(0x3FF4_0000, 4), None, "a device");
+        assert_eq!(mem.bytes(0x5000_1FF0, 32), None, "runs off the end");
+        assert_eq!(mem.bytes(0xFFFF_FFFF, 4), None);
     }
 
     #[test]

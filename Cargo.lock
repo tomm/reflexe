@@ -416,6 +416,7 @@ dependencies = [
  "cranelift-module",
  "cranelift-native",
  "crossbeam-channel",
+ "libc",
  "md-5",
  "region",
  "sha2",

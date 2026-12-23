@@ -1374,6 +1374,78 @@ the interpreter every time (0x40093d0f, about 470k an idle window), exits
 for zero-overhead loops (0x40090b2c, and memset's), whose back-edges could
 be native, and about 1.9M interpreter dispatches before timer events.
 
+#### Staying in the chain (2026-12-23)
+
+New goal: both steady-state windows at 6x flexe, still on stock Cranelift.
+With recorded traces, about half of the time was outside them: chains ended
+for things that could be done without leaving, and event passes that did
+nothing.
+
+- **Idle event passes** (`skip_idle_passes`, `foresee_idle_passes` in
+  `src/interp/mod.rs`). A device deadline is on a clock that follows the
+  core that is ahead, so the core behind makes pass after pass that finds
+  nothing due and sets the next. Those are now passed over, from the start
+  of a batch too; `Cpu::flexe_event` still says where flexe's next one is.
+  Any change to a device, a line or a compare goes back to flexe's passes.
+- **Window faults** (`src/jit/window.rs`): the fault and its canonical
+  vector run as one call, and the chain goes on.
+- **More native instructions**: zero-overhead loops and their back-edges,
+  ROTW, RFE, L32E and S32E, RUR and WUR, most special registers.
+- **Masked interrupts** no longer end a chain, and a helper applies what a
+  device did to the interrupt lines itself.
+- **Resuming**: the rest of a trace cut short by an event or the batch's
+  end becomes a trace of its own.
+- **Huge pages** for generated code (`madvise`, Linux only; the `libc`
+  crate is a new direct dependency).
+- **Devices**: a DMA buffer goes to the VGA capture without a copy, one
+  without sync edges is stored whole, and the ULP's idle pass is found
+  where it was left.
+
+`tools/bench/bench.sh`, before (median of 3) and after (median of 5):
+
+| Gcycles | before | after | flexe | flexe / reflexe |
+|-|-|-|-|-|
+| Idle, per emulated second | 1.64 | 0.93 | 7.02 | **7.57** |
+| Busy, per emulated second | 1.62 | 0.96 | 6.10 | **6.35** |
+| Scenario | 3.04 | 2.12 | | |
+| First frame | 0.393 | 0.410 | | |
+
+Exact: suite, golden steady state, and both `--check-trace` runs. These did
+not find everything. `foresee_idle_passes` could raise a device's interrupt
+early if the other core's batch had ended on a window fault just as an
+event fell due; `skipped_event_passes_change_nothing` found that, and
+`CoreLink::overdue` fixes it. So a change to event passes needs that test,
+not only the traces.
+
+About fifty deliberately broken versions each fail a test, but two, which
+drop checks that are only cautious: `Compiled::native_start`, and `guard_live`
+after a ROTW. The mutations also showed that
+`retw_updates_the_chain_guard` no longer reached the RETW stub, as traces
+now run on through RETW; it does again.
+
+Tried: traces of 96 (idle +3%) and 40 (idle +9%, busy +5%); checkpoints
+every 12 (no better); a threshold of 100 (busy -1.5%, idle +4%); wider
+blocks in the VGA sync scan (slower, 3% to 7%).
+
+What is left: ROM hooks (`__fixdfsi`, `__floatsidf`) end a chain about 44k
+times a busy window, and `Tail` traces save and restore all callee-saved
+registers (about 4%), which stock Cranelift gives no way round.
+
+#### Other platforms (2026-12-23)
+
+macOS on Apple Silicon shows each thread its JIT memory as either writable
+or executable, and nothing switched it: `src/jit/memory.rs` now does. The
+ABI takes any absolute firmware path, not only one starting with `/`.
+
+- **Windows x64**, under Wine: the unit, ABI, connector and initial-state
+  tests pass, and the scenario, idle and busy runs match flexe's artifacts.
+- **ARM64**, a Linux build under QEMU: every test passes, and idle and busy
+  match flexe's artifacts. QEMU does not show missing cache maintenance.
+- **macOS** and **Windows ARM64**: `cargo check` only. The Apple Silicon fix
+  has not run on a Mac.
+- Speed was measured on Linux x64 only. On Windows the ABI cannot ask the
+  host to shut down when a scripted run ends (it sends SIGTERM).
+
 #### Working notes for a new session
 
 - Build with `cargo build --release`. The benchmark and the golden test

@@ -59,6 +59,17 @@ impl PeriphClock {
         best
     }
 
+    /// How far `core` is behind the clock: 0 if it leads, or if its next
+    /// sample would not simply add to it.
+    pub fn lag(&self, ccount: [u32; 2], core: usize) -> u64 {
+        let elapsed = ccount[core].wrapping_sub(self.last_ccount[core]);
+        if !self.valid[core] || elapsed >= i32::MAX as u32 {
+            return 0;
+        }
+        let own = self.core_cycles[core].saturating_add(elapsed as u64);
+        self.peek(ccount).saturating_sub(own)
+    }
+
     /// [`peek`](Self::peek) with `core` `ahead` cycles further on (flexe
     /// `periph_lact_counter_at_ccount`'s sampling). None when the future
     /// CCOUNT is not ahead of the clock's anchor.

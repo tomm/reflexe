@@ -111,6 +111,21 @@ impl Pass {
     }
 }
 
+impl Pass {
+    /// The first step, going round from step `from`, that is `ticks` or more
+    /// after it; None if that is `from` itself, a lap later.
+    fn first_after(&self, from: usize, ticks: u64) -> Option<usize> {
+        let start = self.steps[from].ticks;
+        let (before, on) = self.steps.split_at(from);
+        let k = on.partition_point(|s| s.ticks - start < ticks);
+        if k < on.len() {
+            return Some(from + k);
+        }
+        let k = before.partition_point(|s| self.ticks - start + s.ticks < ticks);
+        (k < from).then_some(k)
+    }
+}
+
 /// A pass being recorded, and whether it can be skipped so far.
 struct Recording {
     pass: Pass,
@@ -154,6 +169,8 @@ impl UlpBus for Recorder<'_, '_> {
 #[derive(Default)]
 pub(super) struct Idle {
     pass: Option<Pass>,
+    /// The step of the pass the ULP was last left at.
+    at: usize,
     recording: Option<Recording>,
     cooldown: u32,
     /// Steps since the ULP was last at a step of the pass: when the program
@@ -179,7 +196,14 @@ impl Idle {
             self.maybe_record(ulp);
             return false;
         };
-        let Some(from) = pass.steps.iter().position(|s| s.state == state) else {
+        // Mostly where it was left.
+        let is_at = |s: &Step| s.state == state;
+        let from = if pass.steps.get(self.at).is_some_and(is_at) {
+            Some(self.at)
+        } else {
+            pass.steps.iter().position(is_at)
+        };
+        let Some(from) = from else {
             self.misses += 1;
             if self.misses > COOLDOWN {
                 self.pass = None;
@@ -208,17 +232,17 @@ impl Idle {
         let room = bound.saturating_sub(ulp.ticks);
         let laps = room / pass.ticks;
         let rest = room - laps * pass.ticks;
-        let n = pass.steps.len();
-        let (to, lap) = (0..n)
-            .map(|k| (from + k) % n)
-            .find(|&k| pass.between(from, k).0 >= rest)
-            .map_or((from, laps + 1), |k| (k, laps));
+        let (to, lap) = match pass.first_after(from, rest) {
+            Some(k) => (k, laps),
+            None => (from, laps + 1),
+        };
         let (ticks, instructions) = pass.between(from, to);
         let ticks = lap * pass.ticks + ticks;
         if ticks == 0 {
             return false;
         }
         pass.steps[to].state.set(ulp);
+        self.at = to;
         ulp.ticks += ticks;
         ulp.instructions += lap * pass.instructions + instructions;
         true

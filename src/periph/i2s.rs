@@ -197,7 +197,8 @@ impl Port {
 
 pub struct I2s {
     pub port: [Port; PORT_COUNT],
-    /// The bytes of the last TX buffer handed to the sink, kept to reuse.
+    /// The bytes of the last TX buffer handed to the sink that was not
+    /// contiguous, kept to reuse.
     tx_buffer: Vec<u8>,
 }
 
@@ -299,17 +300,23 @@ impl Peripherals {
         }
 
         if len != 0 && self.i2s_tx_sink.is_some() {
-            let mut data = std::mem::take(&mut self.i2s.tx_buffer);
-            mem.read_into(buf, len, &mut data);
+            let mut copy = std::mem::take(&mut self.i2s.tx_buffer);
+            let data = match mem.bytes(buf, len) {
+                Some(data) => data,
+                None => {
+                    mem.read_into(buf, len, &mut copy);
+                    &copy
+                }
+            };
             let (rate, bits, channels) = (
                 s.sample_rate(true),
                 s.bits_per_sample(true),
                 s.channel_count(true),
             );
             if let Some(sink) = &mut self.i2s_tx_sink {
-                sink(port, &data, rate, bits as u8, channels as u8);
+                sink(port, data, rate, bits as u8, channels as u8);
             }
-            self.i2s.tx_buffer = data;
+            self.i2s.tx_buffer = copy;
         }
 
         let s = &mut self.i2s.port[port];

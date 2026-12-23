@@ -238,6 +238,20 @@ impl Vga {
             *p = [w[2], w[3], w[0], w[1]];
         }
 
+        // Most buffers hold the sync levels as they are.
+        let levels = u32::from_ne_bytes([self.previous_pixel; 4]);
+        let changes = data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .fold(0, |changes, &w| changes | (u32::from_ne_bytes(w) ^ levels));
+        if changes & 0xC0C0_C0C0 == 0 {
+            self.store_run(&pixels);
+            self.previous_pixel = pixels.last().copied().unwrap_or(self.previous_pixel);
+            self.pixels = pixels;
+            return;
+        }
+
         // Runs between sync edges go to the raster whole; at an edge, the
         // edge's effect, then its pixel. Eight pixels with no falling edge
         // among them (nor from the one before) are passed over at once.

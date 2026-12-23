@@ -211,15 +211,24 @@ fn watchpoint_matches(bus: &Bus, addr: u32) -> bool {
 /// Whether `insns` instructions can run as one native step: within the
 /// batch, with no deliverable interrupt waiting and no timer event inside.
 pub fn span_safe(cpu: &Cpu, insns: u32) -> bool {
+    span_before(cpu, insns, cpu.flexe_event())
+}
+
+/// [`span_safe`] for a hook that leaves the machine as its instructions
+/// would: an event pass that changes nothing may fall inside.
+pub fn exact_span_safe(cpu: &Cpu, insns: u32) -> bool {
+    span_before(cpu, insns, cpu.next_timer_event)
+}
+
+fn span_before(cpu: &Cpu, insns: u32, event: u32) -> bool {
     if cpu.native_span_room != 0 && cpu.native_span_room < insns {
         return false;
     }
     if cpu.irq_check && cpu.interrupt & cpu.intenable != 0 {
         return false;
     }
-    cpu.next_timer_event == u32::MAX
-        || ((cpu.ccount.wrapping_sub(cpu.next_timer_event) as i32) < 0
-            && cpu.next_timer_event.wrapping_sub(cpu.ccount) > insns)
+    event == u32::MAX
+        || ((cpu.ccount.wrapping_sub(event) as i32) < 0 && event.wrapping_sub(cpu.ccount) > insns)
 }
 
 /// Charge all but the dispatch's own instruction.
@@ -438,9 +447,10 @@ pub(super) fn lact_get_time(
         return 0;
     }
 
-    if cpu.next_timer_event != u32::MAX
-        && ((cpu.ccount.wrapping_sub(cpu.next_timer_event) as i32) >= 0
-            || cpu.next_timer_event.wrapping_sub(cpu.ccount) <= LACT_MAX_INSNS)
+    let event = cpu.flexe_event();
+    if event != u32::MAX
+        && ((cpu.ccount.wrapping_sub(event) as i32) >= 0
+            || event.wrapping_sub(cpu.ccount) <= LACT_MAX_INSNS)
     {
         return 0;
     }

@@ -18,7 +18,7 @@
 //! The host calls `vdp_setup` and then `vdp_loop` on its VDP thread; the
 //! rest come from any thread.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
@@ -56,6 +56,8 @@ static MODE: AtomicU32 = AtomicU32::new(u32::MAX);
 
 /// The largest frame `copyVgaFramebuffer` writes: 1024x768 RGB.
 const MAX_FRAME: usize = 1024 * 768 * 3;
+
+#[cfg(unix)]
 const SIGTERM: i32 = 15;
 
 #[cfg(unix)]
@@ -107,7 +109,7 @@ fn emulated(cycles: u64) -> Duration {
 
 /// The adapter's environment as a [`ReflexeConfig`].
 fn config() -> ReflexeConfig {
-    let image = env("AGON_FLEXE_FIRMWARE").filter(|p| p.starts_with('/'));
+    let image = env("AGON_FLEXE_FIRMWARE").filter(|p| Path::new(p).is_absolute());
     let Some(image) = image else {
         usage_error("AGON_FLEXE_FIRMWARE must name an absolute .bin path");
     };

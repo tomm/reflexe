@@ -53,6 +53,12 @@ pub struct CoreLink {
     pub kicked: bool,
     /// Something above changed since the core last looked.
     pub dirty: bool,
+    /// The core passes over event passes that would change nothing, so it
+    /// must look again (`dirty`) when a device changes.
+    pub skipping: bool,
+    /// The core's last run ended with an event pass due but not made, so
+    /// something may be due on the devices' clocks.
+    pub overdue: bool,
 }
 
 impl CoreLink {
@@ -250,6 +256,14 @@ impl Peripherals {
         self.event_candidates = [all; 2];
     }
 
+    /// How far `core` is behind the devices' clocks: for that many cycles
+    /// they stand still, if the other core does.
+    pub fn clock_lag(&self, core: usize) -> u64 {
+        let ccounts = self.ccounts();
+        let timg = self.timg_clock.lag(ccounts, core);
+        self.event_clock.lag(ccounts, core).min(timg)
+    }
+
     pub fn ccounts(&self) -> [u32; 2] {
         [self.cores[0].ccount, self.cores[1].ccount]
     }
@@ -309,6 +323,9 @@ impl Peripherals {
         let Some(dev) = self.page(addr) else {
             return false;
         };
+        for link in &mut self.cores {
+            link.dirty |= link.skipping;
+        }
 
         match dev {
             Dev::Default | Dev::Unported => {}

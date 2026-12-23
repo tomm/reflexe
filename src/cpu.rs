@@ -122,6 +122,15 @@ pub mod ps {
     pub fn woe(ps: u32) -> bool {
         ps & WOE != 0
     }
+
+    /// PS.INTLEVEL, raised to EXCM_LEVEL while PS.EXCM is set.
+    pub fn effective_intlevel(ps: u32) -> u32 {
+        if excm(ps) {
+            intlevel(ps).max(super::EXCM_LEVEL)
+        } else {
+            intlevel(ps)
+        }
+    }
 }
 
 /// ESP32 XCHAL_EXCM_LEVEL: exception mode masks interrupt levels 1-3.
@@ -141,6 +150,14 @@ pub struct Cpu {
     pub ccount: u32,
     /// Nearest CCOMPARE (or peripheral event) in CCOUNT terms.
     pub next_timer_event: u32,
+    /// `next_timer_event` passes over event passes that would change nothing
+    /// ([`Cpu::settle_event`]): flexe has one at `skip_from`, if that is yet
+    /// to come, and every `skip_step` cycles from there. Zero: it does not.
+    pub skip_from: u32,
+    pub skip_step: u32,
+    /// Idle event passes may be passed over: the core is in a run that will
+    /// settle them.
+    pub skip_events: bool,
     pub windowbase: u32,
     pub ps: u32,
     pub sar: u32,
@@ -295,6 +312,9 @@ impl Cpu {
             pc: target::RESET_VECTOR,
             ccount: 0,
             next_timer_event: u32::MAX,
+            skip_from: 0,
+            skip_step: 0,
+            skip_events: false,
             windowbase: 0,
             ps: ps::WOE | ps::EXCM | 0xF,
             sar: 0,
@@ -368,6 +388,30 @@ impl Cpu {
         }
     }
 
+    /// The next event pass as flexe has it, whether or not it is one that
+    /// `next_timer_event` passes over.
+    #[inline(always)]
+    pub fn flexe_event(&self) -> u32 {
+        if self.skip_step == 0 {
+            return self.next_timer_event;
+        }
+        let since = self.ccount.wrapping_sub(self.skip_from);
+        if (since as i32) < 0 {
+            return self.skip_from;
+        }
+        let done = since / self.skip_step;
+        let next = self.skip_from as u64 + (done as u64 + 1) * self.skip_step as u64;
+        next.min(self.next_timer_event as u64) as u32
+    }
+
+    /// Go back to flexe's event passes, as something may have changed that
+    /// they depend on.
+    #[inline(always)]
+    pub fn settle_event(&mut self) {
+        self.next_timer_event = self.flexe_event();
+        self.skip_step = 0;
+    }
+
     /// Refresh the cached WINDOWSTART bits for WB+1..WB+3.
     #[inline(always)]
     pub fn window_hazard_refresh(&mut self) {
@@ -381,10 +425,10 @@ impl Cpu {
         self.window_hazard = (((ws | (ws << 16)) >> shift) & 7) as u8;
     }
 
-    /// Whether a pending, enabled interrupt is above the current level.
-    pub fn irq_is_deliverable(&self) -> bool {
+    /// Whether a pending, enabled interrupt is above `ps`'s level.
+    pub fn irq_is_deliverable(&self, ps: u32) -> bool {
         let mut pending = self.interrupt & self.intenable;
-        let level = self.effective_intlevel();
+        let level = ps::effective_intlevel(ps);
         while pending != 0 {
             let line = pending.trailing_zeros() as usize;
             if self.int_level[line] as u32 > level {
@@ -395,14 +439,8 @@ impl Cpu {
         false
     }
 
-    /// PS.INTLEVEL, raised to EXCM_LEVEL while PS.EXCM is set.
     pub fn effective_intlevel(&self) -> u32 {
-        let level = ps::intlevel(self.ps);
-        if ps::excm(self.ps) && EXCM_LEVEL > level {
-            EXCM_LEVEL
-        } else {
-            level
-        }
+        ps::effective_intlevel(self.ps)
     }
 
     pub fn request_irq_check(&mut self) {

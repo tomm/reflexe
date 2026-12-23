@@ -9,6 +9,11 @@
 //! same page, so no page's protection may change once it is in use. Sharing
 //! keeps the code of all compiler threads together, in the order it was
 //! compiled.
+//!
+//! macOS on Apple Silicon allows such memory only as `MAP_JIT` (which
+//! `region` asks for), and each thread then sees all of it as either
+//! writable or executable. A thread switches to writing when it allocates
+//! and back when it finalizes; other threads go on running code meanwhile.
 
 use std::io;
 use std::sync::Mutex;
@@ -36,6 +41,28 @@ static CODE: Mutex<Chunk> = Mutex::new(Chunk {
     pos: 0,
 });
 
+/// Traces spread over far more pages than the instruction TLB has entries
+/// for. Only a hint: it may not be to be had.
+#[cfg(target_os = "linux")]
+fn ask_for_huge_pages(base: usize, len: usize) {
+    // SAFETY: the range was just mapped, and the advice changes no contents.
+    unsafe { libc::madvise(base as *mut libc::c_void, len, libc::MADV_HUGEPAGE) };
+}
+
+#[cfg(not(target_os = "linux"))]
+fn ask_for_huge_pages(_base: usize, _len: usize) {}
+
+/// Let this thread write code, or run it: see the module's documentation.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn let_thread_write(write: bool) {
+    // SAFETY: a thread that may write runs no generated code until it
+    // finalizes what it wrote.
+    unsafe { libc::pthread_jit_write_protect_np(!write as libc::c_int) };
+}
+
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+fn let_thread_write(_write: bool) {}
+
 impl Chunk {
     fn allocate(&mut self, size: usize, align: usize) -> io::Result<*mut u8> {
         let mut at = self.pos.next_multiple_of(align);
@@ -45,6 +72,7 @@ impl Chunk {
                 .map_err(io::Error::other)?;
             self.base = chunk.as_mut_ptr::<u8>() as usize;
             std::mem::forget(chunk);
+            ask_for_huge_pages(self.base, len);
             self.len = len;
             at = 0;
         }
@@ -75,6 +103,7 @@ impl JITMemoryProvider for PackedMemory {
         let align = (align as usize).max(ALIGN);
         let p = CODE.lock().unwrap().allocate(size, align)?;
         self.unflushed.push((p as usize, size));
+        let_thread_write(true);
         Ok(p)
     }
 
@@ -85,6 +114,8 @@ impl JITMemoryProvider for PackedMemory {
     /// Make the code written since the last finalize safe to run, where
     /// the processor needs that (on x86-64 it does not).
     fn finalize(&mut self, _branch_protection: BranchProtection) -> ModuleResult<()> {
+        let_thread_write(false);
+
         for (p, len) in self.unflushed.drain(..) {
             // SAFETY: the range was allocated above and lies in a chunk.
             unsafe {

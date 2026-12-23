@@ -18,6 +18,9 @@ md-5 = "0.10"
 region = "3.0.2"
 wasmtime-jit-icache-coherence = { package = "wasmtime-internal-jit-icache-coherence", version = "=51.0.1" }
 
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 sha2 = "0.10"
 

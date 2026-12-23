@@ -84,6 +84,15 @@ pub enum Test {
     Gez,
 }
 
+/// When a loop instruction skips its loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Skip {
+    Never,
+    Zero,
+    /// Zero or negative.
+    NotPositive,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cond {
     /// Register against zero.
@@ -131,6 +140,8 @@ pub enum Op {
     Rsil(u8, u8),
     /// Special register = t.
     Wsr(u8, SrTarget),
+    /// WINDOWBASE moves by this many windows.
+    Rotw(i32),
     /// S32C1I t, s, off.
     S32c1i(u8, u8, u32),
 
@@ -145,6 +156,11 @@ pub enum Op {
     CallReg(u8, u8),
     /// RETW, RETW.N.
     Retw,
+    /// RFE.
+    Rfe,
+    /// LOOP, LOOPNEZ or LOOPGTZ on a count, with LEND: a transfer there if
+    /// it skips the loop.
+    Loop(u8, Skip, u32),
     /// The interpreter executes it. `true`: it always transfers control,
     /// so nothing follows it in a trace.
     Helper(bool),
@@ -166,10 +182,16 @@ pub enum SrSource {
 /// Where WSR writes a special register to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SrTarget {
-    /// A `u32` at this offset in the CPU, which nothing else follows.
-    Field(u32),
+    /// A `u32` at this offset in the CPU, which nothing else follows, and
+    /// the bits it has.
+    Field(u32, u32),
+    Sar,
     /// PS, which may unmask an interrupt or change the window checks.
     Ps,
+    /// LBEG or LEND, at this offset: they matter while a loop is active.
+    Loop(u32),
+    /// LCOUNT, which may make a loop active.
+    Lcount,
 }
 
 /// The special registers WSR writes natively: PS, and plain fields whose
@@ -178,9 +200,20 @@ fn sr_target(n: u32) -> Option<SrTarget> {
     use crate::cpu::sr;
     use std::mem::offset_of;
 
-    let field = |off: usize| Some(SrTarget::Field(off as u32));
+    let bits = |off: usize, mask| Some(SrTarget::Field(off as u32, mask));
+    let field = |off: usize| bits(off, u32::MAX);
     match n {
         sr::PS => Some(SrTarget::Ps),
+        sr::SAR => Some(SrTarget::Sar),
+        sr::LBEG => Some(SrTarget::Loop(offset_of!(Cpu, lbeg) as u32)),
+        sr::LEND => Some(SrTarget::Loop(offset_of!(Cpu, lend) as u32)),
+        sr::LCOUNT => Some(SrTarget::Lcount),
+        sr::BR => bits(offset_of!(Cpu, br), 0xFFFF),
+        sr::ACCLO => field(offset_of!(Cpu, acclo)),
+        sr::ACCHI => bits(offset_of!(Cpu, acchi), 0xFF),
+        32..=35 => field(offset_of!(Cpu, mr) + 4 * (n - sr::MR0) as usize),
+        194..=199 => field(offset_of!(Cpu, eps) + 4 * (n - sr::EPS2 + 1) as usize),
+        sr::CPENABLE => field(offset_of!(Cpu, cpenable)),
         sr::SCOMPARE1 => field(offset_of!(Cpu, scompare1)),
         sr::EXCCAUSE => field(offset_of!(Cpu, exccause)),
         sr::EXCVADDR => field(offset_of!(Cpu, excvaddr)),
@@ -210,6 +243,13 @@ fn sr_source(n: u32) -> Option<SrSource> {
         sr::LCOUNT => field(offset_of!(Cpu, lcount)),
         sr::SAR => field(offset_of!(Cpu, sar)),
         sr::BR => field(offset_of!(Cpu, br)),
+        sr::ACCLO => field(offset_of!(Cpu, acclo)),
+        sr::ACCHI => field(offset_of!(Cpu, acchi)),
+        32..=35 => field(offset_of!(Cpu, mr) + 4 * (n - sr::MR0) as usize),
+        sr::DEPC => field(offset_of!(Cpu, depc)),
+        194..=199 => field(offset_of!(Cpu, eps) + 4 * (n - sr::EPS2 + 1) as usize),
+        sr::CPENABLE => field(offset_of!(Cpu, cpenable)),
+        244..=247 => field(offset_of!(Cpu, misc) + 4 * (n - sr::MISC0) as usize),
         sr::LITBASE => field(offset_of!(Cpu, litbase)),
         sr::WINDOWBASE => field(offset_of!(Cpu, windowbase)),
         sr::WINDOWSTART => field(offset_of!(Cpu, windowstart)),
@@ -223,6 +263,24 @@ fn sr_source(n: u32) -> Option<SrSource> {
     }
 }
 
+/// The user registers RUR and WUR know: all plain fields.
+fn user_register(n: u32) -> Option<u32> {
+    use crate::cpu::ur;
+    use std::mem::offset_of;
+
+    let off = match n {
+        ur::EXPSTATE => offset_of!(Cpu, expstate),
+        ur::THREADPTR => offset_of!(Cpu, threadptr),
+        ur::FCR => offset_of!(Cpu, fcr),
+        ur::FSR => offset_of!(Cpu, fsr),
+        ur::F64R_LO => offset_of!(Cpu, f64r_lo),
+        ur::F64R_HI => offset_of!(Cpu, f64r_hi),
+        ur::F64S => offset_of!(Cpu, f64s),
+        _ => return None,
+    };
+    Some(off as u32)
+}
+
 impl Op {
     /// An unconditional transfer or helper: nothing follows it in a trace,
     /// unless the trace goes on at its target.
@@ -234,9 +292,34 @@ impl Op {
                 | Op::Call(..)
                 | Op::CallReg(..)
                 | Op::Retw
+                | Op::Rfe
                 | Op::Helper(true)
                 | Op::Native(_)
         )
+    }
+
+    /// Does nothing but its own work, so the trace may see to a loop's end
+    /// after it.
+    fn plain(&self, reach: Reach) -> bool {
+        match self {
+            Op::Load(..) | Op::Store(..) => reach != Reach::Device,
+            Op::Nop
+            | Op::Bin(..)
+            | Op::Un(..)
+            | Op::Div(..)
+            | Op::AddImm(..)
+            | Op::Const(..)
+            | Op::Slli(..)
+            | Op::Srli(..)
+            | Op::Srai(..)
+            | Op::Extui(..)
+            | Op::SetSar(..)
+            | Op::SetSarImm(_)
+            | Op::MovIf(..)
+            | Op::MovIfBool(..)
+            | Op::Rsr(..) => true,
+            _ => false,
+        }
     }
 }
 
@@ -256,8 +339,12 @@ pub struct Insn {
     /// How a load or store reached memory when recorded.
     pub reach: Reach,
     /// The call size when recorded: PS.CALLINC for an ENTRY or a hook, a0's
-    /// for a RETW.
+    /// for a RETW. For WSR.PS, 1 if it changed whether windows are checked.
     pub size: u8,
+    /// A zero-overhead loop's LEND was right after it when recorded, and
+    /// this LBEG: the trace looks there whether to loop back, and `into` is
+    /// LBEG if it did.
+    pub lbeg: Option<u32>,
 }
 
 /// Instructions the guest ran one after another.
@@ -282,8 +369,15 @@ impl Insn {
 
     /// The PC after it, if a zero-overhead loop ending there would loop
     /// back: not after a transfer, which writes the PC.
+    /// Nor where the trace sees to it.
     pub fn loop_end(&self) -> Option<u32> {
-        self.into.is_none().then_some(self.fall())
+        (self.into.is_none() && self.lbeg.is_none()).then_some(self.fall())
+    }
+
+    /// The LBEG a loop active in `cpu` goes back to after it, if the trace
+    /// can see to that.
+    pub fn loops_to(&self, cpu: &Cpu) -> Option<u32> {
+        (cpu.lend == self.fall() && self.op.plain(self.reach)).then_some(cpu.lbeg)
     }
 }
 
@@ -325,8 +419,12 @@ pub fn insn_at(cpu: &Cpu, bus: &Bus) -> Option<Insn> {
         size: match op {
             Op::Entry(..) => ps::callinc(cpu.ps) as u8,
             Op::Retw => (cpu.a(0) >> 30) as u8,
+            Op::Wsr(s, SrTarget::Ps) => {
+                ((cpu.ps ^ cpu.a(s as u32)) & (ps::WOE | ps::EXCM) != 0) as u8
+            }
             _ => 0,
         },
+        lbeg: None,
     })
 }
 
@@ -433,6 +531,7 @@ fn decode_op(insn: u32, len: u32, pc: u32) -> Option<Op> {
                     }
                     // SYNC group: valid barriers do nothing here.
                     2 if s == 0 && matches!(t, 0 | 1 | 2 | 3 | 8 | 12 | 13 | 15) => Op::Nop,
+                    3 if s == 0 && t == 0 => Op::Rfe,
                     4 => return None,
                     6 => Op::Rsil(t, s),
                     _ => Op::Helper(false),
@@ -446,6 +545,7 @@ fn decode_op(insn: u32, len: u32, pc: u32) -> Option<Op> {
                     2 => Op::SetSar(Sar::Ssa8l, s),
                     3 => Op::SetSar(Sar::Ssa8b, s),
                     4 => Op::SetSarImm((s | ((t & 1) << 4)) as u32),
+                    8 => Op::Rotw(sign_extend(t as u32, 4)),
                     14 => Op::Un(Un::Nsa, t, s),
                     15 => Op::Un(Un::Nsau, t, s),
                     _ => Op::Helper(false),
@@ -517,11 +617,28 @@ fn decode_op(insn: u32, len: u32, pc: u32) -> Option<Op> {
                 11 => Op::MovIf(r, s, t, Test::Gez),
                 12 => Op::MovIfBool(r, s, t, false),
                 13 => Op::MovIfBool(r, s, t, true),
+                14 => match user_register(((s as u32) << 4) | t as u32) {
+                    Some(off) => Op::Rsr(r, SrSource::Field(off)),
+                    None => Op::Helper(false),
+                },
+                15 => match user_register((insn >> 8) & 0xFF) {
+                    Some(off) => Op::Wsr(t, SrTarget::Field(off, u32::MAX)),
+                    None => Op::Helper(false),
+                },
                 _ => Op::Helper(false),
             },
             4 | 5 => {
                 let shift = s | (((op1 & 1) as u8) << 4);
                 Op::Extui(r, t, shift, (1u32 << (op2 + 1)) - 1)
+            }
+            // L32E, S32E.
+            9 => {
+                let off = ((r as u32) << 2).wrapping_sub(64);
+                match op2 {
+                    0 => Op::Load(t, s, off, 4, false),
+                    4 => Op::Store(t, s, off, 4),
+                    _ => Op::Helper(false),
+                }
             }
             _ => Op::Helper(false),
         },
@@ -569,6 +686,10 @@ fn decode_op(insn: u32, len: u32, pc: u32) -> Option<Op> {
                 2 => Op::Branch(Cond::Imm(s, m as u8, B4CONST[r as usize]), target8),
                 _ => match m {
                     1 if r <= 1 => Op::Branch(Cond::Bool(s, r == 1), target8),
+                    1 if (8..=10).contains(&r) => {
+                        let skip = [Skip::Never, Skip::Zero, Skip::NotPositive][r as usize - 8];
+                        Op::Loop(s, skip, next.wrapping_add(imm8).wrapping_add(1))
+                    }
                     2 | 3 => Op::Branch(Cond::ImmU(s, m == 2, B4CONSTU[r as usize]), target8),
                     _ => Op::Helper(false),
                 },
@@ -612,7 +733,16 @@ pub fn link_exits(insns: &[Insn]) -> Vec<LinkExit> {
             target,
         };
         match insn.op {
-            Op::Branch(_, target) => {
+            // The end of a loop, seen to.
+            _ if let Some(lbeg) = insn.lbeg => {
+                if insn.into.is_none() {
+                    exits.push(exit(true, lbeg));
+                }
+                if insn.into.is_some() || i == last {
+                    exits.push(exit(false, insn.fall()));
+                }
+            }
+            Op::Branch(_, target) | Op::Loop(_, _, target) => {
                 if insn.into.is_none() {
                     exits.push(exit(true, target));
                 }

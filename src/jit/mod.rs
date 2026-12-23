@@ -19,6 +19,7 @@ mod emit;
 mod helpers;
 mod memory;
 mod record;
+mod window;
 mod worker;
 
 #[cfg(test)]
@@ -28,6 +29,7 @@ use crate::bus::{Bus, Observed};
 use crate::cpu::{Cpu, ps};
 use crate::hash::FastMap;
 use crate::interp::{self, Accel, PcHook};
+use crate::mem::Reach;
 use decode::{Insn, Op, Trace};
 use emit::{
     CHECKPOINT, Ctx, DYN_ENTRIES, DYN_WAYS, DynEntry, Enter, LEAVE_HELPER, LEAVE_MASK, LEAVE_SLOW,
@@ -193,6 +195,11 @@ struct Compiled {
     f: Option<TraceFn>,
     key: u32,
     len: usize,
+    /// Its first instruction is no helper's.
+    native_start: bool,
+    /// Its second checkpoint, where a trace may start too ([`Jit::resume`]);
+    /// NO_PC if it has none.
+    checkpoint: u32,
     /// The PC after each instruction but the last where a zero-overhead loop
     /// ending there would loop back ([`Insn::loop_end`]; `NO_END` after a
     /// transfer).
@@ -205,6 +212,9 @@ struct Compiled {
     incoming: Vec<*mut Link>,
 }
 
+/// No instruction is there.
+const NO_PC: u32 = u32::MAX;
+
 /// No loop end: after a transfer, which writes the PC.
 const NO_END: u32 = u32::MAX;
 
@@ -216,6 +226,9 @@ impl Compiled {
             f: None,
             key,
             len: insns.len(),
+            native_start: !matches!(insns[0].op, Op::Helper(_) | Op::LoadLit(..))
+                && insns[0].reach != Reach::Device,
+            checkpoint: insns.get(CHECKPOINT).map_or(NO_PC, |i| i.pc),
             lend_lo: ends.clone().min().unwrap_or(1),
             lend_hi: ends.max().unwrap_or(0),
             ends: inner
@@ -318,8 +331,6 @@ pub enum Decline {
     Compiling,
     /// The core is halted, or an interrupt check is due.
     Interrupt,
-    /// The device link has changes to apply.
-    Devices,
     /// A hook may run at the PC.
     Hook,
     /// A new breakpoint flushed the code.
@@ -336,13 +347,12 @@ pub enum Decline {
 }
 
 impl Decline {
-    pub const ALL: [Decline; 12] = [
+    pub const ALL: [Decline; 11] = [
         Decline::Cold,
         Decline::Recorded,
         Decline::NoTrace,
         Decline::Compiling,
         Decline::Interrupt,
-        Decline::Devices,
         Decline::Hook,
         Decline::Breakpoint,
         Decline::Cut,
@@ -387,8 +397,9 @@ pub struct JitStats {
     /// when profiling).
     pub chain_ends: [u64; ChainEnd::ALL.len()],
     pub blocks_compiled: u64,
-    /// Instructions run for a trace that could not (window faults and their
-    /// vectors, mostly).
+    /// Window faults whose vectors ran in a chain.
+    pub faults: u64,
+    /// Instructions run for a trace that could not.
     pub slow: u64,
     /// Wrapper calls that ran traces, and links made between traces.
     pub block_runs: u64,
@@ -441,9 +452,15 @@ pub struct Jit {
     /// Every breakpoint either core has had since the code was last
     /// flushed: no trace runs over one.
     breakpoints: Vec<u32>,
+    /// A VECBASE, and whether hooks run the window vectors there.
+    vectors: (u32, bool),
     /// The interpreter is running cold code: until control leaves the
     /// straight line, there is no trace head to look up.
     cold: bool,
+    /// But for this PC: the next checkpoint of the last trace that an event
+    /// was too near for. What follows the event soon runs as a trace again,
+    /// as events stop traces at their checkpoints, so some start there.
+    resume: u32,
 }
 
 // SAFETY: the raw pointers lead into the JIT's own link arena.
@@ -482,7 +499,9 @@ impl Jit {
             chain_end_sites: FastMap::default(),
             last_decline: Decline::Cold,
             breakpoints: Vec::new(),
+            vectors: (0, false),
             cold: false,
+            resume: NO_PC,
         })
     }
 
@@ -555,6 +574,7 @@ impl Jit {
             trace.incoming.clear();
         }
         self.map_generation = bus.mem.map_generation();
+        self.vectors = (0, false);
         bus.mem.clear_code_marks();
         self.by_key.clear();
         self.lines.clear();
@@ -964,7 +984,8 @@ impl Jit {
         // Traces start where control arrives: the straight line on from a
         // cold PC is cold too.
         if self.cold {
-            if matches!(cpu.pc.wrapping_sub(cpu.prev_pc), 2 | 3) && !cpu.pc_written {
+            let straight = matches!(cpu.pc.wrapping_sub(cpu.prev_pc), 2 | 3) && !cpu.pc_written;
+            if straight && cpu.pc != self.resume {
                 return self.decline(Decline::Cold);
             }
             self.cold = false;
@@ -997,12 +1018,12 @@ impl Jit {
                 Decline::NoTrace
             });
         }
-        if cpu.halted || cpu.irq_check {
-            return self.decline(Decline::Interrupt);
-        }
+
+        // As a dispatch begins.
         let core = cpu.core_id as usize & 1;
-        if bus.periph.cores[core].dirty {
-            return self.decline(Decline::Devices);
+        interp::link_sync(cpu, bus);
+        if cpu.halted || cpu.irq_check && (idx == HOT || cpu.irq_is_deliverable(cpu.ps)) {
+            return self.decline(Decline::Interrupt);
         }
         if idx == HOT {
             let ran = self.record(cpu, bus, hooks, room, key);
@@ -1032,6 +1053,7 @@ impl Jit {
             } else {
                 Decline::Deadline
             };
+            self.resume = trace.checkpoint;
             return self.run_to_event(cpu, bus, hooks, fit, room, why);
         }
         if cpu.lcount > 0
@@ -1044,11 +1066,23 @@ impl Jit {
             return self.decline(Decline::Cut);
         };
 
+        // The interrupt check due after the first instruction would find
+        // nothing. If that one changes PS natively, it checks for itself.
+        let check = cpu.irq_check;
+        if check && !trace.native_start {
+            return self.decline(Decline::Interrupt);
+        }
+
         // The observer sees the state before the chain, once it is known to
         // have run.
         let before = bus.dispatch_observer.is_some().then(|| cpu.clone());
 
+        cpu.irq_check = false;
         let mut ctx = Ctx::new(bus, &self.dyn_links, room);
+        if self.vectors.0 != cpu.vecbase {
+            self.vectors = (cpu.vecbase, hooks.window_vector(cpu.vecbase));
+        }
+        ctx.native_vectors = self.vectors.1 && cpu.breakpoints.is_empty();
         ctx.counted = cpu.ccount;
         ctx.set_limits(cpu);
         // SAFETY: the trace was compiled for this CPU layout, and the
@@ -1105,12 +1139,15 @@ impl Jit {
             }
             if let (Some(observe), Some(before)) = (&mut bus.dispatch_observer, &before) {
                 observe(Observed::Dispatch(before));
-                if ran > 1 {
-                    observe(Observed::Unseen(ran - 1));
+                if ran - ctx.folded > 1 {
+                    observe(Observed::Unseen(ran - ctx.folded - 1));
                 }
             }
             self.stats.block_runs += 1;
+            self.stats.faults += ctx.faults as u64;
             self.stats.instructions += ran as u64;
+        } else {
+            cpu.irq_check = check;
         }
 
         // The instruction it stopped before is the interpreter's: run it

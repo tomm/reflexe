@@ -430,8 +430,15 @@ impl RomStubs {
                 underflow,
             } => {
                 let insns = if registers == 4 { 5 } else { registers + 2 };
+                // A trace of flexe's has its dispatches, which stop for
+                // every event pass.
+                let fits = if bus.dispatch_observer.is_some() {
+                    span_safe(cpu, insns)
+                } else {
+                    firmware::exact_span_safe(cpu, insns)
+                };
                 if !cpu.breakpoints.is_empty()
-                    || !span_safe(cpu, insns)
+                    || !fits
                     || !interp::fast_window_vector(cpu, bus, registers, underflow)
                 {
                     return 0;

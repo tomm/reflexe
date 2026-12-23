@@ -60,12 +60,12 @@ pub unsafe extern "C" fn execute(ctx: *mut Ctx, cpu: *mut Cpu, ccount: u32, cont
 /// return (0), as if the instruction were its last.
 ///
 /// Going on means retiring the instruction here, which must then be all
-/// that retiring does: no device link to apply, no timer due, no interrupt
-/// to take, no loop back-edge. And the rest of the trace must still be what
-/// the interpreter would run: no exception, halt or handoff, no transfer,
-/// CCOUNT and WINDOWBASE as the trace assumed, no loop end ahead, and no
-/// write to translated code. The trace looks at the time left and the
-/// windows ahead for itself.
+/// that retiring does, but for applying the device link: no timer due, no
+/// interrupt to take, no loop back-edge. And the rest of the trace must
+/// still be what the interpreter would run: no exception, halt or handoff,
+/// no transfer, CCOUNT and WINDOWBASE as the trace assumed, no loop end
+/// ahead, and no write to translated code. The trace looks at the time left
+/// and the windows ahead for itself.
 ///
 /// # Safety
 /// As [`run`].
@@ -74,15 +74,16 @@ pub unsafe extern "C" fn step(ctx: *mut Ctx, cpu: *mut Cpu, ccount: u32, cont: *
     let (ctx, cpu, bus) = unsafe { run(ctx, cpu, ccount, cont) };
     let c = unsafe { &*cont };
 
+    // As retiring it does.
+    interp::link_sync(cpu, bus);
+
     let next = c.pc.wrapping_add(c.len);
-    let core = cpu.core_id as usize & 1;
     let ok = cpu.pc == next
         && !cpu.pc_written
         && !cpu.exception
         && !cpu.halted
         && cpu.running
         && !cpu.core_handoff
-        && !bus.periph.cores[core].dirty
         && cpu.ccount == ccount
         && cpu.windowbase == wb
         && (ccount as u64 + 1) < cpu.next_timer_event as u64
@@ -90,7 +91,7 @@ pub unsafe extern "C" fn step(ctx: *mut Ctx, cpu: *mut Cpu, ccount: u32, cont: *
             && (cpu.lend == next || (c.lend_lo <= cpu.lend && cpu.lend <= c.lend_hi)))
         && !bus.mem.code_written()
         && bus.mem.map_generation() == generation
-        && !(cpu.irq_check && cpu.interrupt & cpu.intenable != 0);
+        && !(cpu.irq_check && cpu.irq_is_deliverable(cpu.ps));
     if !ok {
         return 0;
     }
@@ -103,4 +104,14 @@ pub unsafe extern "C" fn step(ctx: *mut Ctx, cpu: *mut Cpu, ccount: u32, cont: *
     ctx.dist = dist;
     ctx.set_limits(cpu);
     1
+}
+
+/// Whether an interrupt check would take an interrupt, with this PS.
+///
+/// # Safety
+/// `cpu` comes from a live trace.
+pub unsafe extern "C" fn irq_due(cpu: *const Cpu, ps: u32) -> u32 {
+    // SAFETY: the trace holds the only references for the call.
+    let cpu = unsafe { &*cpu };
+    cpu.irq_is_deliverable(ps) as u32
 }
