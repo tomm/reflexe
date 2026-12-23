@@ -1308,20 +1308,92 @@ blocks through CALLn again), hot layout, and steps 3.1 and 3.3, which the
 neutral results for deferred stores and the store page table suggest are
 small.
 
+#### Recorded traces (2026-12-22)
+
+New goal: both steady-state windows at 3x flexe, on stock Cranelift. The
+profile was flat, but generated code spent about 11 host instructions per
+guest instruction, front-end bound. In a hot function's block, most were
+not the guest's work: saves and restores, ENTRY's window bookkeeping, exit
+and link checks. So the translator was rewritten around the path the guest
+takes rather than the code as it lies.
+
+- **Traces** (`src/jit/record.rs`). When a PC gets hot (300 arrivals), the
+  JIT makes the interpreter's dispatches from there and notes the path: at
+  most 64 instructions, through branches, jumps, calls, ENTRY, RETW and
+  native hooks. It is exact by construction. An instruction that faults
+  into a window vector is noted once, when it runs. A recording cut short
+  by an interrupt or the batch's end is dropped, up to 4 times.
+- **Straight-line code** (`src/jit/emit.rs`). Registers are SSA values by
+  physical slot, whichever window they belong to, written through as
+  before. PS, SAR, WINDOWBASE and WINDOWSTART are tracked and stored only
+  at exits, so a call and its return inside a trace cost almost nothing. A
+  RETW whose a0 came from the trace's own CALL needs no check.
+- **One window check** where the trace first reaches further ahead: the
+  distance to the next live window is passed from trace to trace. Blocks
+  cut for a window hazard, their variants and `Cpu::ar_wrap` are gone.
+- **Time left** is one register, compared at the head, every 8 instructions
+  and after a helper. CCOUNT is passed on in a register too.
+- **Memory**: `Memory::near_read` and `near_write` hold a page's mapping
+  only if the pages either side continue it (and, for stores, none of the
+  three has held translated code). One lookup then serves every access off
+  a pointer. Constant addresses in the data SRAM need none. An access
+  recorded as a device's is a helper in the trace.
+- **Leaving**: a chain returns to `run_block` for anything slow, which runs
+  the interpreter's dispatch there. This replaces the in-chain window trap
+  (`build_trap_exit`, `helpers::trap`).
+- Fat LTO with one codegen unit: idle −7%, busy −7%, first frame −10%, for
+  a release build of 2 to 4 minutes. `CARGO_PROFILE_RELEASE_LTO=off
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16` builds quickly for iterating.
+- Up to three compiler threads, as a trace takes longer to compile than a
+  block did (about 1.4 ms against 0.5 ms). With two, the first frame was
+  0.54 against 0.44 (without LTO).
+
+`tools/bench/bench.sh 3`, before and after:
+
+| Gcycles | before | after | flexe | flexe / reflexe |
+|-|-|-|-|-|
+| Idle, per emulated second | 2.81 | 1.64 | 7.37 | **4.49** |
+| Busy, per emulated second | 2.65 | 1.62 | 6.26 | **3.85** |
+| Scenario | 3.49 | 3.04 | | |
+| First frame | 0.408 | 0.393 | | |
+
+Exact: suite, golden steady state, and both `--check-trace` runs (the M0
+scenario, and 1.32G cycles of the 60-frame steady workload in place of the
+lost M3 input). Tests: `random_programs_match_the_interpreter` runs random
+programs of functions calling each other through every window size, with
+loops, critical sections, devices, function pointers and timer interrupts.
+It was added after `--check-trace` found a WINDOWSTART bug the random-block
+test could not. Twenty deliberately broken versions each fail a test.
+
+Tried: traces of 128 instructions (no faster, first frame 0.62 against
+0.54) and 40 (idle +6%); thresholds of 100 and 50 (steady state no better,
+first frame +27% and more); the single-pass register allocator (busy +65%).
+
+What is left, from `REFLEXE_JIT_PROFILE`: loads and stores that leave for
+the interpreter every time (0x40093d0f, about 470k an idle window), exits
+for zero-overhead loops (0x40090b2c, and memset's), whose back-edges could
+be native, and about 1.9M interpreter dispatches before timer events.
+
 #### Working notes for a new session
 
 - Build with `cargo build --release`. The benchmark and the golden test
   need `tools/flexe-trace/build.sh`, which builds `flexe-trace` with
   `--from` and `--perf-ctl`.
 - To check exactness after a change to the JIT:
-  - `cargo test --release`, about 55 s;
+  - `cargo test --release`, about 65 s once built;
   - `cargo test --release --test agon steady -- --ignored`, about 10 s
     once `target/steady-golden/` exists;
   - both `--check-trace` runs, about 50 s and 15 s:
     `target/release/reflexe-agon --firmware FW --uart2-in target/m4/uart2-in.bin --keys target/m4/keys.txt --mouse target/m4/mouse.txt --done 0x42:0.5 --check-trace target/m4/scenario.bin.zst --out DIR`
     and
-    `target/release/reflexe-agon --firmware FW --uart2-in target/m3/uart2-in.bin --cycles 400000000 --check-trace target/m3/uart.bin.zst --out DIR`.
-    A clean run prints no error.
+    `target/release/reflexe-agon --firmware FW --uart2-in target/m3/uart2-in.bin --seconds 5.5 --check-trace target/m3/uart.bin.zst --out DIR`,
+    each with `--serial-console --flexe-batches --flexe-regions`.
+    A clean run prints no error. `target/` holds the traces; to make them
+    again, `scenario.py target/m4`, the mouse script
+    `2500 10 5 0 0`, `2600 -3 -2 1 1`, `2700 0 0 0 0` (a line each) and
+    `steady.py target/m3 60` give the inputs, and `flexe-trace` with the
+    same inputs and `--trace FILE --trace-full` records them, without
+    `--no-poll-spin`.
   - For a new native path, add a directed test in `src/jit/tests.rs`,
     then check that a deliberately broken version of the path fails it.
 - For a quick measurement, run `ONLY=idle FLEXE=none tools/bench/bench.sh 3`

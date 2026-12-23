@@ -5,6 +5,7 @@
 //! to MMIO (see [`crate::machine`]), or are counted as unmapped.
 
 use crate::Error;
+use crate::hash::FastMap;
 use crate::target::{self, BACKING_COUNT, BACKINGS, Backing};
 
 pub const PAGE_SIZE: u32 = 4096;
@@ -65,6 +66,17 @@ pub struct Memory {
     /// less the page's guest address, so that `host = entry + guest`, or
     /// -1 if unmapped.
     host_table: Vec<i64>,
+    /// `host_table` for accesses up to a page either side of an address in
+    /// the page: its entry where the pages before and after are mapped on
+    /// from the same place, else 0. One lookup then serves every access
+    /// off a base register.
+    near_read: Vec<i64>,
+    /// `near_read`, but 0 also where any of the three pages has held
+    /// translated code since the marks were last cleared, so that stores
+    /// off a base register need no check for code.
+    near_write: Vec<i64>,
+    /// The guest pages mapped to each arena page.
+    guests: FastMap<u32, Vec<u32>>,
     flash_usable_size: u32,
     unmapped_count: u64,
     unmapped_first: u32,
@@ -85,10 +97,42 @@ pub struct CodeTracker {
     /// Nonzero for an arena line ([`CODE_LINE_SHIFT`]) holding translated
     /// code.
     lines: Vec<u8>,
+    /// Arena pages holding, or having held, marked lines since the marks
+    /// were last cleared.
+    pages: Vec<bool>,
     /// Arena lines written since [`Memory::take_code_writes`].
     written: Vec<u32>,
     /// Bumped by every page-table change, which moves code under guest PCs.
     map_generation: u64,
+}
+
+/// How an address can be reached (see [`Memory::reach`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reach {
+    /// Through the near table, by its base register's page.
+    Near,
+    /// Mapped, but only its own page's entry (and, for a store, its code
+    /// line) can say so.
+    Exact,
+    /// Not RAM.
+    Device,
+}
+
+/// See [`Memory::raw_views`].
+#[derive(Clone, Copy)]
+pub struct RawViews {
+    /// For each 4 KiB guest page, the host address of guest address 0 as
+    /// that page maps it, or -1 if unmapped.
+    pub host: *const i64,
+    /// `host`, where it holds for a page either side too; else 0.
+    pub near_read: *const i64,
+    /// `near_read`, where none of the three pages holds translated code.
+    pub near_write: *const i64,
+    /// The code line flags, indexed by host address >> [`CODE_LINE_SHIFT`].
+    pub code_lines: *const u8,
+    /// The host address of guest address 0 as [`target::DATA_SRAM`], which
+    /// never moves and never holds code, maps it.
+    pub data_sram: i64,
 }
 
 /// A run of guest pages mapped contiguously into one backing.
@@ -136,11 +180,15 @@ impl Memory {
             backing_size,
             page_table: vec![UNMAPPED; PAGE_COUNT],
             host_table: vec![-1; PAGE_COUNT],
+            near_read: vec![0; PAGE_COUNT],
+            near_write: vec![0; PAGE_COUNT],
+            guests: FastMap::default(),
             flash_usable_size: 0,
             unmapped_count: 0,
             unmapped_first: 0,
             code: CodeTracker {
                 lines: vec![0; ((total + ARENA_PAD) >> CODE_LINE_SHIFT) + 2],
+                pages: vec![false; ((total + ARENA_PAD) >> 12) + 1],
                 ..CodeTracker::default()
             },
         };
@@ -253,15 +301,48 @@ impl Memory {
     }
 
     /// Point guest page `page` at arena offset `entry` (or [`UNMAPPED`]),
-    /// in both page tables.
+    /// in every page table.
     fn set_entry(&mut self, page: u32, entry: u32) {
-        self.page_table[page as usize] = entry;
+        let old = std::mem::replace(&mut self.page_table[page as usize], entry);
+        if old != UNMAPPED
+            && let Some(guests) = self.guests.get_mut(&(old >> 12))
+        {
+            guests.retain(|&g| g != page);
+        }
+        if entry != UNMAPPED {
+            self.guests.entry(entry >> 12).or_default().push(page);
+        }
+
         self.host_table[page as usize] = if entry == UNMAPPED {
             -1
         } else {
             let host = self.arena.as_ptr() as i64 + entry as i64;
             host - ((page as i64) << 12)
         };
+        self.refresh_near(page);
+    }
+
+    /// Bring the near tables up to date for a changed page and the pages
+    /// either side.
+    fn refresh_near(&mut self, page: u32) {
+        let last = PAGE_COUNT as u32 - 1;
+        for p in page.saturating_sub(1)..=(page + 1).min(last) {
+            let mut read = 0;
+            let mut write = 0;
+            if p > 0 && p < last {
+                let around = p as usize - 1..p as usize + 2;
+                let entry = self.host_table[p as usize];
+                if entry >= 0 && self.host_table[around.clone()].iter().all(|&e| e == entry) {
+                    read = entry;
+                    let code = |&e: &u32| e != UNMAPPED && self.code.pages[(e >> 12) as usize];
+                    if !self.page_table[around].iter().any(code) {
+                        write = entry;
+                    }
+                }
+            }
+            self.near_read[p as usize] = read;
+            self.near_write[p as usize] = write;
+        }
     }
 
     /// Arena offset of a mapped guest address.
@@ -423,12 +504,24 @@ impl Memory {
     /// Mark the arena line holding offset `h` as holding translated code.
     pub fn mark_code(&mut self, h: u32) {
         self.code.lines[(h >> CODE_LINE_SHIFT) as usize] = 1;
+        if !std::mem::replace(&mut self.code.pages[(h >> 12) as usize], true) {
+            for page in self.guests.get(&(h >> 12)).cloned().unwrap_or_default() {
+                self.refresh_near(page);
+            }
+        }
     }
 
     /// Forget every code mark (the translator dropped all its code).
     pub fn clear_code_marks(&mut self) {
         self.code.lines.fill(0);
         self.code.written.clear();
+        for h in 0..self.code.pages.len() {
+            if std::mem::take(&mut self.code.pages[h]) {
+                for page in self.guests.get(&(h as u32)).cloned().unwrap_or_default() {
+                    self.refresh_near(page);
+                }
+            }
+        }
     }
 
     /// Arena lines holding code that were written since the last call.
@@ -449,13 +542,33 @@ impl Memory {
     }
 
     /// Raw views for generated code, which stay put for the life of the
-    /// Memory: the host table (for each 4 KiB guest page, the host address
-    /// of guest address 0 as that page maps it, or -1 if unmapped), and the
-    /// code line flags indexed by host address >> [`CODE_LINE_SHIFT`].
-    pub fn raw_views(&mut self) -> (*const i64, *const u8) {
+    /// Memory.
+    pub fn raw_views(&mut self) -> RawViews {
         let lines = self.code.lines.as_ptr();
         let arena_line = self.arena.as_ptr() as usize >> CODE_LINE_SHIFT;
-        (self.host_table.as_ptr(), lines.wrapping_sub(arena_line))
+        RawViews {
+            host: self.host_table.as_ptr(),
+            near_read: self.near_read.as_ptr(),
+            near_write: self.near_write.as_ptr(),
+            code_lines: lines.wrapping_sub(arena_line),
+            data_sram: self.host_table[(target::DATA_SRAM.start >> 12) as usize],
+        }
+    }
+
+    /// How generated code may reach a load's or store's address.
+    pub fn reach(&self, base: u32, addr: u32, store: bool) -> Reach {
+        let near = if store {
+            &self.near_write
+        } else {
+            &self.near_read
+        };
+        if near[(base >> 12) as usize] != 0 {
+            Reach::Near
+        } else if self.is_mapped(addr) {
+            Reach::Exact
+        } else {
+            Reach::Device
+        }
     }
 
     /// Copy bytes into mapped guest memory, page by page (flexe `mem_load`).

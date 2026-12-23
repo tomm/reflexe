@@ -2,19 +2,14 @@
 //!
 //! Each case mirrors `interp::exec`. What has no native translation becomes an
 //! [`Op::Helper`], which runs the interpreter's own code for that instruction,
-//! so anything rare or awkward stays exact. The block carries on after a
+//! so anything rare or awkward stays exact. The trace carries on after a
 //! helper when the machine is still in a state it can run in.
 
 use crate::bus::Bus;
-use crate::cpu::Cpu;
+use crate::cpu::{Cpu, ps};
 use crate::interp;
+use crate::mem::Reach;
 use crate::target;
-
-/// The most instructions in a block (as in flexe).
-pub const MAX_BLOCK: usize = 64;
-
-/// Window need that depends on PS.CALLINC (ENTRY), so is found at run time.
-pub const NEED_DYNAMIC: u8 = 0xFF;
 
 const B4CONST: [i32; 16] = [-1, 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 16, 32, 64, 128, 256];
 const B4CONSTU: [u32; 16] = [
@@ -139,10 +134,8 @@ pub enum Op {
     /// S32C1I t, s, off.
     S32c1i(u8, u8, u32),
 
-    /// J to a target the block carries on at: it only retires.
-    Goto(u32),
-
-    // ----- Terminators -----
+    // ----- Transfers: each ends the trace unless it goes on at the target
+    // ([`Insn::into`]) -----
     Branch(Cond, u32),
     Jump(u32),
     JumpReg(u8),
@@ -153,12 +146,11 @@ pub enum Op {
     /// RETW, RETW.N.
     Retw,
     /// The interpreter executes it. `true`: it always transfers control,
-    /// so nothing follows it in a block.
+    /// so nothing follows it in a trace.
     Helper(bool),
-    /// ENTRY as, frame size in bytes: only a block's first instruction.
+    /// ENTRY as, frame size in bytes.
     Entry(u8, u32),
-    /// A hook run as one dispatch, then a return to the caller: a block of
-    /// its own, at the hook's PC.
+    /// A hook run as one dispatch, then a return to the caller.
     Native(crate::interp::NativeStub),
 }
 
@@ -167,7 +159,7 @@ pub enum Op {
 pub enum SrSource {
     /// A `u32` at this offset in the CPU.
     Field(u32),
-    /// CCOUNT, which a block counts itself.
+    /// CCOUNT, which a trace counts itself.
     Ccount,
 }
 
@@ -232,9 +224,8 @@ fn sr_source(n: u32) -> Option<SrSource> {
 }
 
 impl Op {
-    /// An unconditional transfer or helper: nothing follows it in a block.
-    /// A conditional branch leaves by a side exit when taken, and the block
-    /// carries on along the fall-through path.
+    /// An unconditional transfer or helper: nothing follows it in a trace,
+    /// unless the trace goes on at its target.
     pub fn ends_block(&self) -> bool {
         matches!(
             self,
@@ -247,36 +238,6 @@ impl Op {
                 | Op::Native(_)
         )
     }
-
-    /// Registers read, as a bit mask of a0..a15.
-    pub fn reads(&self) -> u16 {
-        let r = |x: u8| 1u16 << x;
-        match *self {
-            Op::Bin(_, _, a, b) | Op::Div(_, _, a, b) => r(a) | r(b),
-            Op::Un(_, _, a)
-            | Op::AddImm(_, a, _)
-            | Op::Slli(_, a, _)
-            | Op::Srli(_, a, _)
-            | Op::Srai(_, a, _)
-            | Op::Extui(_, a, _, _)
-            | Op::SetSar(_, a)
-            | Op::Load(_, a, _, _, _) => r(a),
-            Op::MovIf(d, a, t, _) => r(d) | r(a) | r(t),
-            Op::MovIfBool(d, a, _, _) => r(d) | r(a),
-            Op::Store(v, base, _, _) | Op::S32c1i(v, base, _) => r(v) | r(base),
-            Op::Branch(c, _) => match c {
-                Cond::Zero(a, _)
-                | Cond::Imm(a, _, _)
-                | Cond::ImmU(a, _, _)
-                | Cond::Bit(a, _, _) => r(a),
-                Cond::Regs(_, a, b) => r(a) | r(b),
-                Cond::Bool(..) => 0,
-            },
-            Op::JumpReg(s) | Op::CallReg(_, s) | Op::Wsr(s, _) => r(s),
-            Op::Retw => r(0),
-            _ => 0,
-        }
-    }
 }
 
 /// One decoded guest instruction.
@@ -286,31 +247,43 @@ pub struct Insn {
     pub raw: u32,
     pub len: u32,
     pub op: Op,
-    /// The highest logical window its operands touch, or [`NEED_DYNAMIC`].
+    /// The highest logical window its operands touch (but for ENTRY, whose
+    /// reach depends on `size`).
     pub need: u8,
+    /// It transfers control to this PC, as when recorded, where the trace
+    /// goes on.
+    pub into: Option<u32>,
+    /// How a load or store reached memory when recorded.
+    pub reach: Reach,
+    /// The call size when recorded: PS.CALLINC for an ENTRY or a hook, a0's
+    /// for a RETW.
+    pub size: u8,
+}
+
+/// Instructions the guest ran one after another.
+#[derive(Clone, Debug)]
+pub struct Trace {
+    pub insns: Vec<Insn>,
+    /// A jump to the trace's head from within may stay in it: no hook would
+    /// run there.
+    pub loops: bool,
 }
 
 impl Insn {
-    /// The PC after it: a [`Op::Goto`]'s target, else the fall-through.
+    /// The PC after it, where the trace goes on.
     pub fn next(&self) -> u32 {
-        match self.op {
-            Op::Goto(target) => target,
-            _ => self.pc.wrapping_add(self.len),
-        }
+        self.into.unwrap_or(self.fall())
     }
 
-    /// Whether it transfers control within the block, writing the PC.
-    pub fn jumps_inside(&self) -> bool {
-        matches!(self.op, Op::Goto(_))
+    /// The PC of the instruction that follows it in memory.
+    pub fn fall(&self) -> u32 {
+        self.pc.wrapping_add(self.len)
     }
 
     /// The PC after it, if a zero-overhead loop ending there would loop
-    /// back: not after a jump, which writes the PC.
+    /// back: not after a transfer, which writes the PC.
     pub fn loop_end(&self) -> Option<u32> {
-        if self.jumps_inside() {
-            return None;
-        }
-        Some(self.pc.wrapping_add(self.len))
+        self.into.is_none().then_some(self.fall())
     }
 }
 
@@ -319,79 +292,42 @@ fn sign_extend(val: u32, bits: u32) -> i32 {
     ((val << shift) as i32) >> shift
 }
 
-/// Decode a block from `pc`: up to [`MAX_BLOCK`] instructions, ending after
-/// an unconditional transfer, or before anything that must not run here. An
-/// ENTRY only starts a block, where its window check is made on entry.
-/// The block at `pc`, of at most `limit` instructions. It carries on
-/// through a J to a target that is not already in it and where `hooked` is
-/// false (a hook runs when control arrives).
-pub fn decode_block(
-    cpu: &Cpu,
-    bus: &Bus,
-    pc: u32,
-    limit: usize,
-    hooked: &dyn Fn(u32) -> bool,
-) -> Vec<Insn> {
-    let mut insns: Vec<Insn> = Vec::new();
-    let mut at = pc;
-    while insns.len() < limit.min(MAX_BLOCK) {
-        if !target::is_executable(at) {
-            break;
-        }
-        let Some((raw, len)) = interp::fetch(bus, at) else {
-            break;
-        };
-        let Some(mut op) = decode(raw, len, at) else {
-            break;
-        };
-
-        // A side exit before the first instruction would stand for no
-        // dispatch at all, so a divide there runs as a helper.
-        if insns.is_empty() && matches!(op, Op::Div(..)) {
-            op = Op::Helper(false);
-        }
-        if !insns.is_empty() && is_entry(raw, len) {
-            break;
-        }
-        let need = if is_entry(raw, len) {
-            op = Op::Entry(((raw >> 8) & 0xF) as u8, ((raw >> 12) & 0xFFF) << 3);
-            NEED_DYNAMIC
-        } else {
-            interp::operand_need(cpu, raw, len) as u8
-        };
-
-        if let Op::Jump(target) = op
-            && insns.len() + 1 < limit.min(MAX_BLOCK)
-            && target != at
-            && !insns.iter().any(|i| i.pc == target)
-            && !hooked(target)
-        {
-            op = Op::Goto(target);
-        }
-        let insn = Insn {
-            pc: at,
-            raw,
-            len,
-            op,
-            need,
-        };
-        insns.push(insn);
-        if op.ends_block() {
-            break;
-        }
-        at = insn.next();
+/// The instruction at the CPU's PC as a trace holds it, about to run, going
+/// on to the next in memory; None if it must not be in one.
+pub fn insn_at(cpu: &Cpu, bus: &Bus) -> Option<Insn> {
+    let pc = cpu.pc;
+    if !target::is_executable(pc) {
+        return None;
     }
-    end_on_exit(&mut insns);
-    insns
-}
+    let (raw, len) = interp::fetch(bus, pc)?;
+    let mut op = decode(raw, len, pc)?;
 
-/// A block that stops just after a [`Op::Goto`] leaves by it instead.
-pub fn end_on_exit(insns: &mut [Insn]) {
-    if let Some(last) = insns.last_mut()
-        && let Op::Goto(target) = last.op
-    {
-        last.op = Op::Jump(target);
+    if is_entry(raw, len) {
+        op = Op::Entry(((raw >> 8) & 0xF) as u8, ((raw >> 12) & 0xFFF) << 3);
     }
+
+    let access = |base: u8, off: u32, store| {
+        let base = cpu.a(base as u32);
+        bus.mem.reach(base, base.wrapping_add(off), store)
+    };
+    Some(Insn {
+        pc,
+        raw,
+        len,
+        op,
+        need: interp::operand_need(cpu, raw, len) as u8,
+        into: None,
+        reach: match op {
+            Op::Load(_, base, off, ..) => access(base, off, false),
+            Op::Store(_, base, off, _) | Op::S32c1i(_, base, off) => access(base, off, true),
+            _ => Reach::Near,
+        },
+        size: match op {
+            Op::Entry(..) => ps::callinc(cpu.ps) as u8,
+            Op::Retw => (cpu.a(0) >> 30) as u8,
+            _ => 0,
+        },
+    })
 }
 
 fn is_entry(raw: u32, len: u32) -> bool {
@@ -653,50 +589,42 @@ fn decode_op(insn: u32, len: u32, pc: u32) -> Option<Op> {
     })
 }
 
-/// An exit with a target known when the block is compiled, which may be
-/// linked straight to the block there.
+/// An exit with a target known when the trace is compiled, which may be
+/// linked straight to the trace there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LinkExit {
     /// The instruction it leaves from.
     pub insn: usize,
     /// A taken branch, jump or call (PC written); else the fall-through.
     pub taken: bool,
-    /// The target, if fixed.
     pub target: u32,
-    /// For CALL(X)4/8/12, the PS.CALLINC it sets, which the target's ENTRY
-    /// reads.
-    pub callinc: Option<u8>,
-    /// The target is in a register (RET, JX, CALLX, RETW): the slot caches
-    /// the last one.
-    pub dynamic: bool,
 }
 
-/// A block's linkable exits, in a fixed order: the emitter and the JIT
-/// number link slots by it.
+/// A trace's linkable exits, in a fixed order: the emitter and the JIT
+/// number its links by it. A transfer through a register has none.
 pub fn link_exits(insns: &[Insn]) -> Vec<LinkExit> {
     let mut exits = Vec::new();
     let last = insns.len() - 1;
     for (i, insn) in insns.iter().enumerate() {
-        let exit = |taken, target, callinc, dynamic| LinkExit {
+        let exit = |taken, target| LinkExit {
             insn: i,
             taken,
             target,
-            callinc,
-            dynamic,
         };
         match insn.op {
-            Op::Branch(_, target) | Op::Jump(target) => exits.push(exit(true, target, None, false)),
-            Op::Call(n, target) => exits.push(exit(true, target, (n > 0).then_some(n), false)),
-            Op::CallReg(n, _) => exits.push(exit(true, 0, (n > 0).then_some(n), true)),
-            Op::JumpReg(_) | Op::Retw | Op::Native(_) => exits.push(exit(true, 0, None, true)),
+            Op::Branch(_, target) => {
+                if insn.into.is_none() {
+                    exits.push(exit(true, target));
+                }
+                if insn.into.is_some() || i == last {
+                    exits.push(exit(false, insn.fall()));
+                }
+            }
+            Op::Jump(target) | Op::Call(_, target) if i == last => exits.push(exit(true, target)),
+            op if i == last && !op.ends_block() && !matches!(op, Op::Helper(_)) => {
+                exits.push(exit(false, insn.fall()));
+            }
             _ => {}
-        }
-        let falls = match insn.op {
-            Op::Branch(..) => true,
-            op => !op.ends_block() && !matches!(op, Op::Helper(_)),
-        };
-        if i == last && falls {
-            exits.push(exit(false, insn.next(), None, false));
         }
     }
     exits

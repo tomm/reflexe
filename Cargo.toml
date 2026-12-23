@@ -1,6 +1,6 @@
 [package]
 name = "reflexe"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 
 [lib]
@@ -20,3 +20,8 @@ wasmtime-jit-icache-coherence = { package = "wasmtime-internal-jit-icache-cohere
 
 [dev-dependencies]
 sha2 = "0.10"
+
+[profile.release]
+# The emulation thread spends half its time in this crate's own code.
+codegen-units = 1
+lto = "fat"

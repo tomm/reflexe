@@ -235,8 +235,8 @@ fn run() -> Result<ExitCode, Error> {
         );
         if let Some(top) = jit.top_declines(40) {
             eprintln!(
-                "reflexe-agon: JIT chains {} of {} block runs",
-                s.chained, s.block_runs
+                "reflexe-agon: JIT made {} links; {} instructions run for traces that could not",
+                s.linked, s.slow
             );
             eprintln!("reflexe-agon: chain ends by reason (REFLEXE_JIT_PROFILE):");
             for why in reflexe::jit::ChainEnd::ALL {

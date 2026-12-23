@@ -137,11 +137,6 @@ pub struct Cpu {
     // ----- Hot: touched by nearly every instruction -----
     /// Physical address registers; a0..a15 are a window into them.
     pub ar: [u32; 64],
-    /// Generated code's copy of `ar[0..16]`, so that a window wrapping past
-    /// the end of the register file (WINDOWBASE 13..15) still lies in order
-    /// from `ar[WINDOWBASE * 4]`. Only generated code uses it, between
-    /// loading its registers and storing them back.
-    pub ar_wrap: [u32; 16],
     pub pc: u32,
     pub ccount: u32,
     /// Nearest CCOMPARE (or peripheral event) in CCOUNT terms.
@@ -297,7 +292,6 @@ impl Cpu {
     pub fn new() -> Cpu {
         Cpu {
             ar: [0; 64],
-            ar_wrap: [0; 16],
             pc: target::RESET_VECTOR,
             ccount: 0,
             next_timer_event: u32::MAX,

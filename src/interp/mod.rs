@@ -653,10 +653,14 @@ pub(crate) fn execute(cpu: &mut Cpu, bus: &mut Bus, insn: u32, len: u32) -> bool
     exec::execute(cpu, bus, insn, len)
 }
 
-/// Whether ENTRY would raise a window overflow rather than spill for
-/// itself, as far as the vectors go: they are where the CPU looks.
-pub(crate) fn window_overflow_vectors_ready(cpu: &Cpu, bus: &Bus) -> bool {
-    window::vectors_ready(cpu, bus, vecofs::WINDOW_OVERFLOW4)
+/// Whether the window overflow vectors are where the CPU looks, so that
+/// accesses fault and ENTRY raises an overflow rather than spilling for
+/// itself. None if only some of them are.
+pub(crate) fn window_vectors_ready(cpu: &Cpu, bus: &Bus) -> Option<bool> {
+    let ready = |vec| window::vectors_ready(cpu, bus, vec);
+    let first = ready(vecofs::WINDOW_OVERFLOW4);
+    let rest = [vecofs::WINDOW_OVERFLOW8, vecofs::WINDOW_OVERFLOW12];
+    rest.iter().all(|&v| ready(v) == first).then_some(first)
 }
 
 /// The highest logical window (0..3) an instruction's AR operands touch.

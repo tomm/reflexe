@@ -1,7 +1,7 @@
-//! Where blocks are compiled: on the emulation thread, or on background
+//! Where traces are compiled: on the emulation thread, or on background
 //! threads so compiling never holds up emulation.
 //!
-//! A block is equivalent to interpreting it, so when its code arrives makes
+//! A trace is equivalent to interpreting it, so when its code arrives makes
 //! no difference to the run, only to its speed. The worker sees decoded
 //! instructions only, never guest memory.
 
@@ -12,13 +12,13 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 
 use super::JitConfig;
-use super::decode::Insn;
-use super::emit::{BlockFn, Compiler};
+use super::decode::Trace;
+use super::emit::{Compiler, Stubs, TraceFn};
 
 pub(super) struct Request {
     idx: u32,
-    insns: Vec<Insn>,
-    /// The address of the block's link slots.
+    trace: Trace,
+    /// The address of the trace's links.
     links: usize,
 }
 
@@ -36,26 +36,26 @@ pub enum Translator {
         threads: Vec<JoinHandle<()>>,
         /// Set when the JIT goes: the workers drop what is still queued.
         stop: Arc<AtomicBool>,
-        /// Blocks the workers have finished, and those taken from them.
+        /// Traces the workers have finished, and those taken from them.
         finished: Arc<AtomicUsize>,
         taken: usize,
     },
 }
 
-/// A block's compiled code, or why it has none.
+/// A trace's compiled code, or why it has none.
 pub struct Compiled {
     pub idx: u32,
-    pub code: BlockFn,
+    pub code: TraceFn,
     pub seconds: f64,
 }
 
 impl Translator {
     /// `config.workers` worker threads, or none: compile on the emulation
     /// thread.
-    pub fn new(config: &JitConfig) -> Result<Translator, String> {
+    pub fn new(config: &JitConfig, stubs: Stubs) -> Result<Translator, String> {
         let workers = config.workers;
         if workers == 0 {
-            return Ok(Translator::Here(Box::new(Compiler::new(config)?)));
+            return Ok(Translator::Here(Box::new(Compiler::new(config, stubs)?)));
         }
 
         let (requests, inbox) = channel::<Request>();
@@ -73,7 +73,7 @@ impl Translator {
             let thread = std::thread::Builder::new()
                 .name(format!("reflexe-jit{n}"))
                 .spawn(move || {
-                    let mut compiler = Compiler::new(&config);
+                    let mut compiler = Compiler::new(&config, stubs);
                     // One worker waits on the queue at a time; the lock is
                     // held only while taking a request.
                     let next = || inbox.lock().ok()?.recv().ok();
@@ -83,7 +83,7 @@ impl Translator {
                         }
                         let start = Instant::now();
                         let code = match &mut compiler {
-                            Ok(c) => c.compile(&r.insns, r.links).map(|f| f as usize),
+                            Ok(c) => c.compile(&r.trace, r.links).map(|f| f as usize),
                             Err(e) => Err(e.clone()),
                         };
                         let done = Done {
@@ -97,7 +97,7 @@ impl Translator {
                         finishing.fetch_add(1, Ordering::Release);
                     }
                     // The compiler, and the code it made, go only once the
-                    // JIT has stopped asking: no block can run after this.
+                    // JIT has stopped asking: no trace can run after this.
                     drop(compiler);
                 })
                 .map_err(|e| e.to_string())?;
@@ -113,15 +113,15 @@ impl Translator {
         })
     }
 
-    /// Compile block `idx`. Code made here comes back at once; a worker's
+    /// Compile trace `idx`. Code made here comes back at once; a worker's
     /// comes back from [`Translator::poll`].
-    pub fn submit(&mut self, idx: u32, insns: Vec<Insn>, links: usize) -> Option<Compiled> {
+    pub fn submit(&mut self, idx: u32, trace: Trace, links: usize) -> Option<Compiled> {
         match self {
             Translator::Here(c) => {
                 let start = Instant::now();
                 let code = c
-                    .compile(&insns, links)
-                    .unwrap_or_else(|e| panic!("JIT failed to compile a block: {e}"));
+                    .compile(&trace, links)
+                    .unwrap_or_else(|e| panic!("JIT failed to compile a trace: {e}"));
                 Some(Compiled {
                     idx,
                     code,
@@ -131,7 +131,7 @@ impl Translator {
             Translator::Worker { requests, .. } => {
                 let sent = requests
                     .as_ref()
-                    .is_some_and(|tx| tx.send(Request { idx, insns, links }).is_ok());
+                    .is_some_and(|tx| tx.send(Request { idx, trace, links }).is_ok());
                 assert!(sent, "the JIT worker stopped");
                 None
             }
@@ -161,9 +161,9 @@ impl Translator {
                     *taken += 1;
                     let code = d
                         .code
-                        .unwrap_or_else(|e| panic!("JIT failed to compile a block: {e}"));
+                        .unwrap_or_else(|e| panic!("JIT failed to compile a trace: {e}"));
                     // The worker keeps its code until the JIT is dropped.
-                    let code = code as BlockFn;
+                    let code = code as TraceFn;
                     out.push(Compiled {
                         idx: d.idx,
                         code,

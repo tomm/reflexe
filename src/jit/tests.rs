@@ -1,5 +1,5 @@
-//! Differential tests: random code run as translated blocks (chained once
-//! linked) must leave the machine exactly as the same number of interpreter
+//! Differential tests: code run as translated traces (chained once linked)
+//! must leave the machine exactly as the same number of interpreter
 //! dispatches.
 
 use super::*;
@@ -219,7 +219,7 @@ fn full_state(m: &Machine) -> String {
         "{:?} ar {:x?} pc {:#x} prev {:#x} pw {} ccount {:#x} cycles {} sar {} br {:#x} ps {:#x} \
          wb {} ws {:#x} lcount {} intr {:#x} exc {} exccause {} epc {:x?} halted {} \
          irq_check {} handoff {} intenable {:#x} scompare1 {:#x} next_event {:#x} running {} \
-         hazard {}",
+         hazard {} callsizes {:?} eps {:x?} ccompare {:x?} lbeg {:#x} lend {:#x}",
         State::of(c),
         c.ar,
         c.pc,
@@ -244,7 +244,12 @@ fn full_state(m: &Machine) -> String {
         c.scompare1,
         c.next_timer_event,
         c.running,
-        c.window_hazard
+        c.window_hazard,
+        c.window_callsize,
+        c.eps,
+        c.ccompare,
+        c.lbeg,
+        c.lend
     )
 }
 
@@ -272,7 +277,6 @@ fn random_blocks_match_the_interpreter() {
     jit.threshold = 1;
     let mut ran = 0;
     let mut translated_insns = 0;
-    let mut chained = 0;
 
     for case in 0..5_000u64 {
         let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ (case * 0x1000_0001));
@@ -347,7 +351,6 @@ fn random_blocks_match_the_interpreter() {
         jit.mark_code_in(&mut jit_m.bus);
         for round in 0..8 {
             let before = full_state(&jit_m);
-            let chains = jit.stats.chained;
             let k = jit.run(&mut jit_m.cpu, &mut jit_m.bus, &mut NoHooks, 1000);
             let steps = if k == 0 {
                 assert_eq!(
@@ -360,7 +363,6 @@ fn random_blocks_match_the_interpreter() {
             } else {
                 ran += 1;
                 translated_insns += k as u64;
-                chained += jit.stats.chained - chains;
                 k
             };
 
@@ -382,10 +384,9 @@ fn random_blocks_match_the_interpreter() {
     }
 
     eprintln!(
-        "{ran} block runs ({chained} chained), {translated_insns} instructions, compiled in {:.2}s",
+        "{ran} trace runs, {translated_insns} instructions, compiled in {:.2}s",
         jit.stats.compile_seconds
     );
-    assert!(chained > 1_000, "only {chained} runs chained");
     assert!(ran > 2_500, "only {ran} cases translated");
     assert!(
         translated_insns > 12_000,
@@ -393,39 +394,51 @@ fn random_blocks_match_the_interpreter() {
     );
 }
 
-/// A helper that moves LEND to its own end: the dispatch after it takes the
-/// loop back-edge, so the block must end there.
+/// A helper that moves LEND to its own end, or to a later instruction's in
+/// the trace: the loop goes back from there, so the trace must end with the
+/// helper.
 #[test]
-fn helper_setting_lend_at_its_own_end_ends_the_block() {
+fn helper_setting_lend_ends_the_trace() {
+    for lend in [BASE + 3, BASE + 6] {
+        helper_setting_lend(lend);
+    }
+}
+
+fn helper_setting_lend(lend: u32) {
     // WSR.LEND a2; ADDI a3, a3, 1; ADDI a3, a3, 1.
     let mut code = Vec::new();
     for w in [0x13_0120u32, 0x01_C332, 0x01_C332] {
         code.extend_from_slice(&w.to_le_bytes()[..3]);
     }
 
+    // Recorded with LEND set elsewhere, the trace goes on past the WSR.
     let mut jit = Jit::new(&JitConfig::in_line()).unwrap();
     jit.threshold = 1;
-    let mut machines = [machine(7, &code), machine(7, &code)];
-    for m in &mut machines {
+    let mut machines = [(); 3].map(|_| machine(7, &code));
+    for (i, m) in machines.iter_mut().enumerate() {
         let c = &mut m.cpu;
         c.real_window_vectors = false;
         c.window_hazard_refresh();
         c.interrupt = 0;
         c.next_timer_event = u32::MAX;
-        c.set_a(2, BASE + 3);
+        c.set_a(2, if i == 0 { BASE + 0x200 } else { lend });
         c.lcount = 2;
         c.lbeg = BASE + 3;
         c.lend = BASE + 0x100;
     }
-    let [interp_m, jit_m] = &mut machines;
+    let [warm, interp_m, jit_m] = &mut machines;
 
-    jit.sync_all(&mut jit_m.bus);
+    jit.sync_all(&mut warm.bus);
+    jit.run(&mut warm.cpu, &mut warm.bus, &mut NoHooks, 1000);
+    jit.mark_code_in(&mut jit_m.bus);
+    let runs = jit.stats.block_runs;
     let k = jit.run(&mut jit_m.cpu, &mut jit_m.bus, &mut NoHooks, 1000);
-    assert_eq!(k, 1, "the block went on past the loop end");
+    assert_eq!(jit.stats.block_runs, runs + 1, "no trace ran");
+    assert_eq!(k, 1, "the trace went on past the loop end");
     interp::step_dispatch(&mut interp_m.cpu, &mut interp_m.bus, &mut NoHooks);
     assert_eq!(full_state(interp_m), full_state(jit_m));
     assert_eq!(jit_m.cpu.pc, BASE + 3);
-    assert_eq!(jit_m.cpu.lcount, 1);
+    assert_eq!(jit_m.cpu.lcount, if lend == BASE + 3 { 1 } else { 2 });
 }
 
 /// ADDI.N a5, a5, 1; RETW.N, returning to itself with call size 1:
@@ -454,13 +467,13 @@ fn retw_chains_across_the_window_wrap() {
 
     let mut chained = 0;
     for round in 0..12 {
-        let before = jit.stats.chained;
+        let before = jit.stats.linked;
         let k = jit.run(&mut jit_m.cpu, &mut jit_m.bus, &mut NoHooks, 1000);
         let steps = if k == 0 {
             interp::step_dispatch(&mut jit_m.cpu, &mut jit_m.bus, &mut NoHooks);
             1
         } else {
-            chained += jit.stats.chained - before;
+            chained += jit.stats.linked - before;
             k
         };
         for _ in 0..steps {
@@ -531,7 +544,7 @@ fn entry_updates_the_chain_guard() {
     while jit_m.cpu.windowbase != 0 {
         step(interp_m, jit_m, &mut jit);
     }
-    assert!(jit.stats.chained > 0, "nothing chained");
+    assert!(jit.stats.block_runs > 0, "no trace ran");
 
     for m in [&mut *interp_m, &mut *jit_m] {
         m.cpu.windowstart |= 1 << 4;
@@ -601,7 +614,7 @@ fn retw_updates_the_chain_guard() {
             }
         }
         if round == 7 {
-            assert!(jit.stats.chained > 0, "the RETW never chained");
+            assert!(jit.stats.linked > 0, "the RETW never chained");
         }
 
         // From the RETW; and, until the RETW chains, from the return block
@@ -681,14 +694,14 @@ fn native_stubs_match_their_hooks() {
                 "pending {pending:#x}, round {round}"
             );
         }
-        assert!(jit.stats.chained > 0, "nothing chained");
+        assert!(jit.stats.block_runs > 0, "no trace ran");
         if pending == 0 {
             assert!(
                 jit_m.cpu.ar[3] > 32,
                 "the loop stalled at {}",
                 jit_m.cpu.ar[3]
             );
-            assert!(jit.stub_blocks.contains_key(&s), "no native stub");
+            assert_eq!(jit.stats.slow, 0, "the hook ran as one");
         } else {
             assert!(jit_m.cpu.ps & ps::EXCM != 0, "no interrupt taken");
         }
@@ -812,16 +825,7 @@ fn window_traps_case(interrupts: bool) {
         assert!(taken > 20, "{taken} interrupts taken");
     }
     assert!(jit_m.cpu.ar[4] > DRAM + 0x800 + 20, "the loop stalled");
-    assert!(
-        jit.stats.window_traps > 100,
-        "{} traps",
-        jit.stats.window_traps
-    );
-    assert!(
-        jit.stats.chain_traps > 100,
-        "{} traps in chains",
-        jit.stats.chain_traps
-    );
+    assert!(jit.stats.slow > 100, "{} trapped", jit.stats.slow);
 }
 
 /// A JX that alternates between two targets whose links share an entry in
@@ -832,9 +836,9 @@ fn window_traps_case(interrupts: bool) {
 fn dynamic_links_are_for_their_own_target() {
     // BASE: XOR a3, a3, a6; JX a3. At p and q: ADDI.N a4 (or a5), 1; J BASE.
     let p = BASE + 0x10;
-    let q = (BASE + 0x1000..BASE + 0x1F00)
+    let q = (BASE + 0x3000..BASE + 0x4F00)
         .step_by(2)
-        .find(|&q| emit::dyn_set(q) == emit::dyn_set(p))
+        .find(|&q| dyn_set(q) == dyn_set(p))
         .expect("a colliding target");
     let mut code = vec![0u8; (q - BASE) as usize + 8];
     code[..6].copy_from_slice(&[0x60, 0x33, 0x30, 0xA0, 0x03, 0x00]);
@@ -890,9 +894,9 @@ fn dynamic_links_are_for_their_own_target() {
 fn colliding_dynamic_targets_keep_chaining() {
     // As in dynamic_links_are_for_their_own_target.
     let p = BASE + 0x10;
-    let q = (BASE + 0x1000..BASE + 0x1F00)
+    let q = (BASE + 0x3000..BASE + 0x4F00)
         .step_by(2)
-        .find(|&q| emit::dyn_set(q) == emit::dyn_set(p))
+        .find(|&q| dyn_set(q) == dyn_set(p))
         .expect("a colliding target");
     let mut code = vec![0u8; (q - BASE) as usize + 8];
     code[..6].copy_from_slice(&[0x60, 0x33, 0x30, 0xA0, 0x03, 0x00]);
@@ -1041,7 +1045,7 @@ fn breakpoints_stop_translated_code() {
             interp::step_dispatch(&mut interp_m.cpu, &mut interp_m.bus, &mut NoHooks);
         }
     }
-    assert!(jit.stats.chained > 0);
+    assert!(jit.stats.block_runs > 0);
     assert_eq!(full_state(interp_m), full_state(jit_m));
 
     // Past the breakpoint-to-be, so the old block over it comes first.
@@ -1185,4 +1189,442 @@ fn translated_loads_from_illegal_regions_fault_as_interpreted() {
         assert_eq!((c.epc[0], c.excvaddr), (BASE + 2, 0x1000_0000));
         assert_eq!(c.ar[5], 0x5555, "destination untouched");
     }
+}
+
+/// The programs of [`random_programs_match_the_interpreter`]: a main loop
+/// calling functions that call each other, windows and all.
+struct Program {
+    rng: Rng,
+    code: Vec<u8>,
+}
+
+/// Functions of a random program, each in a space of its own.
+const FUNCTIONS: u32 = 13;
+const SPACE: u32 = 0x200;
+/// Literals before the code: function pointers, then data and a device.
+const LITERALS: u32 = BASE - 256;
+/// GPIO_OUT, which reads back what was written.
+const DEVICE: u32 = 0x3FF4_4004;
+
+fn function(i: u32) -> u32 {
+    BASE + i * SPACE
+}
+
+impl Program {
+    fn pc(&self) -> u32 {
+        BASE + self.code.len() as u32
+    }
+
+    fn put(&mut self, w: u32, len: usize) {
+        self.code.extend_from_slice(&w.to_le_bytes()[..len]);
+    }
+
+    /// A register to write: not the stack pointer or return address, and
+    /// not often one in a window ahead.
+    fn dest(&mut self) -> u32 {
+        2 + self.rng.below(if self.rng.0 & 0x700 == 0 { 14 } else { 6 })
+    }
+
+    fn l32r(&mut self, t: u32, literal: u32) {
+        let at = LITERALS + literal * 4;
+        let offset = at.wrapping_sub((self.pc() + 3) & !3) >> 2;
+        self.put((offset & 0xFFFF) << 8 | t << 4 | 1, 3);
+    }
+
+    fn call(&mut self, n: u32, target: u32) {
+        let offset = (target.wrapping_sub((self.pc() & !3) + 4) >> 2) & 0x3FFFF;
+        self.put(offset << 6 | n << 4 | 5, 3);
+    }
+
+    /// Something for function `me` (main: 0) to do.
+    fn statement(&mut self, me: u32, depth: u32) {
+        let (d, s, t) = (self.dest(), self.dest(), self.dest());
+        let imm8 = self.rng.below(256);
+        let small = self.rng.below(16) * 4;
+        let load = |t: u32, s: u32, imm: u32, r: u32| imm << 16 | r << 12 | s << 8 | t << 4 | 2;
+        let sr = |op2: u32, n: u32, t: u32| op2 << 20 | 3 << 16 | n << 8 | t << 4;
+        match self.rng.below(20) {
+            // ALU, ADDI, EXTUI.
+            0..=2 => {
+                let op2 = [1, 2, 3, 8, 9, 10, 11, 12, 15][self.rng.below(9) as usize];
+                self.put(op2 << 20 | d << 12 | s << 8 | t << 4, 3);
+            }
+            3 => self.put(load(d, s, imm8, 0xC), 3),
+            4 => self.put(5 << 20 | 4 << 16 | d << 12 | 3 << 8 | t << 4, 3),
+            // SSR or SSL or SSA8L, then SLL, SRL, SRA or SRC.
+            5 => {
+                let op = self.rng.below(3);
+                self.put(4 << 20 | op << 12 | s << 8, 3);
+                let op2 = [8, 9, 10, 11][self.rng.below(4) as usize];
+                self.put(op2 << 20 | 1 << 16 | d << 12 | s << 8 | t << 4, 3);
+            }
+            // The stack frame.
+            6 => self.put(load(d, 1, small >> 2 & 3, 2), 3),
+            7 => self.put(load(s, 1, small >> 2 & 3, 6), 3),
+            // Data through a pointer: loads and stores of each size.
+            8 | 9 => {
+                self.l32r(d, FUNCTIONS + self.rng.0 as u32 % 3);
+                for _ in 0..1 + self.rng.below(3) {
+                    let r = [0, 1, 2, 4, 5, 6, 9][self.rng.below(7) as usize];
+                    let t = if t == d { 2 + (d - 1) % 6 } else { t };
+                    let imm = self.rng.below(32);
+                    self.put(load(t, d, imm, r), 3);
+                }
+            }
+            // A device.
+            10 => {
+                self.l32r(d, FUNCTIONS + 3);
+                let t = if t == d { 2 + (d - 1) % 6 } else { t };
+                let r = [2, 6][self.rng.below(2) as usize];
+                self.put(load(t, d, 0, r), 3);
+            }
+            // A critical section.
+            11 if depth < 2 => {
+                let keep = 2 + self.rng.below(2);
+                let level = self.rng.below(6);
+                self.put(6 << 12 | level << 8 | keep << 4, 3);
+                for _ in 0..self.rng.below(3) {
+                    let r = 4 + self.rng.below(4);
+                    self.put(load(r, r, imm8, 0xC), 3);
+                }
+                self.put(sr(1, 230, keep), 3);
+            }
+            // S32C1I, with SCOMPARE1 what may be there.
+            12 => {
+                self.l32r(d, FUNCTIONS + 1);
+                let t = if t == d { 2 + (d - 1) % 6 } else { t };
+                self.put(load(t, d, 1, 2), 3);
+                if self.rng.below(2) == 0 {
+                    self.put(sr(1, 12, t), 3);
+                }
+                self.put(load(t, d, 1, 0xE), 3);
+            }
+            // RSR of CCOUNT, PS, SAR, WINDOWBASE, WINDOWSTART or EPC1.
+            13 => {
+                let n = [234, 230, 3, 72, 73, 177][self.rng.below(6) as usize];
+                self.put(sr(0, n, d), 3);
+            }
+            // An if.
+            14 | 15 if depth < 3 => {
+                let at = self.code.len();
+                self.put(0, 3);
+                for _ in 0..1 + self.rng.below(3) {
+                    self.statement(me, depth + 1);
+                }
+                let over = (self.code.len() - at) as u32 - 4;
+                let w = if self.rng.below(2) == 0 {
+                    let r = [0, 1, 2, 3, 6, 7, 9, 10, 11, 14][self.rng.below(10) as usize];
+                    (over & 0xFF) << 16 | r << 12 | s << 8 | t << 4 | 7
+                } else {
+                    over << 12 | s << 8 | self.rng.below(4) << 6 | 0x16
+                };
+                if over < 128 {
+                    self.code[at..at + 3].copy_from_slice(&w.to_le_bytes()[..3]);
+                } else {
+                    // Too far for a branch: NOP.
+                    self.code[at..at + 3].copy_from_slice(&[0xF0, 0x20, 0x00]);
+                }
+            }
+            // A zero-overhead loop.
+            16 if depth == 0 => {
+                self.put(load(d, 0, 1 + self.rng.0 as u32 % 5, 0xA), 3);
+                let at = self.code.len();
+                self.put(0, 3);
+                for _ in 0..1 + self.rng.below(4) {
+                    let r = 2 + self.rng.below(6);
+                    self.put(load(r, r, imm8, 0xC), 3);
+                }
+                let over = (self.code.len() - at) as u32 - 4;
+                let w = over << 16 | 8 << 12 | d << 8 | 0x76;
+                self.code[at..at + 3].copy_from_slice(&w.to_le_bytes()[..3]);
+            }
+            // A call to a later function, by name or by pointer.
+            _ if me + 1 < FUNCTIONS => {
+                let n = [2, 2, 2, 1, 3][self.rng.below(5) as usize];
+                let callee = me + 1 + self.rng.below((FUNCTIONS - me - 1).min(3));
+                self.put(s << 8 | s << 4 | (n * 4 + 2) << 12 | 2 << 20, 3);
+                if self.rng.below(4) == 0 {
+                    self.l32r(n * 4 + 3, callee);
+                    self.put(3 << 6 | n << 4 | (n * 4 + 3) << 8, 3);
+                } else {
+                    self.call(n, function(callee));
+                }
+            }
+            _ => self.put(0xF03D, 2),
+        }
+    }
+
+    fn new(seed: u64) -> Program {
+        let mut p = Program {
+            rng: Rng(seed),
+            code: Vec::new(),
+        };
+        for me in 0..FUNCTIONS {
+            p.code.resize((me * SPACE) as usize, 0);
+            if me > 0 {
+                let frame = 4 + p.rng.below(4) * 2;
+                p.put(frame << 12 | 1 << 8 | 0x36, 3);
+            } else {
+                // The main loop counts in a7, which its calls do not touch.
+                p.put(0x01_C772, 3);
+            }
+
+            let start = p.pc();
+            for _ in 0..2 + p.rng.below(8) {
+                if p.pc() - start < SPACE - 0xA0 {
+                    p.statement(me, 0);
+                }
+            }
+            if me > 0 {
+                p.put(0xF01D, 2);
+            } else {
+                let offset = BASE.wrapping_sub(p.pc() + 4) & 0x3FFFF;
+                p.put(offset << 6 | 6, 3);
+            }
+            assert!(p.code.len() <= ((me + 1) * SPACE) as usize, "too long");
+        }
+        p
+    }
+
+    fn machine(&self, seed: u64) -> Machine {
+        let mut m = machine(seed, &self.code);
+        for (offset, vector) in interp::CANONICAL_VECTORS {
+            m.bus.mem.load(VECBASE + offset, vector).unwrap();
+        }
+        // WSR.CCOMPARE0 a0; RFE.
+        m.bus
+            .mem
+            .load(VECBASE + 0x300, &[0x00, 0xF0, 0x13, 0x00, 0x30, 0x00])
+            .unwrap();
+        let data = [DRAM + 0x100, DRAM + 0x1000 - 32, DRAM + 0x200, DEVICE];
+        let literals = (0..FUNCTIONS).map(function).chain(data);
+        for (i, v) in literals.enumerate() {
+            m.bus.mem.ram_write32(LITERALS + i as u32 * 4, v);
+        }
+        // The stack, holding pointers into itself.
+        for i in 0..0x400 {
+            m.bus.mem.ram_write32(DRAM + 0x4000 + i * 4, DRAM + 0x4800);
+        }
+
+        let cpu = &mut m.cpu;
+        cpu.ar = [DRAM + 0x4C00; 64];
+        cpu.windowbase = 0;
+        cpu.windowstart = 1;
+        cpu.ps = ps::WOE;
+        cpu.real_window_vectors = true;
+        cpu.lcount = 0;
+        cpu.interrupt = 0;
+        cpu.intenable = 1 << 6;
+        cpu.ccompare = [0; 3];
+        cpu.next_timer_event = u32::MAX;
+        cpu.window_hazard_refresh();
+        m
+    }
+}
+
+/// Programs of functions that call each other through every size of window,
+/// overflowing and underflowing as they go, with branches, loops, critical
+/// sections, devices and function pointers, a timer interrupt now and then,
+/// and batches of every length: hot, so recorded, linked and run as chains.
+#[test]
+fn random_programs_match_the_interpreter() {
+    use crate::stubs::RomStubs;
+
+    let mut translated = 0;
+    let mut slow = 0;
+    let mut linked = 0;
+    for case in 0..250u64 {
+        let seed = 0x1234_5678_9ABC_DEF1 ^ (case * 0x1_0000_0001_0001);
+        let program = Program::new(seed);
+        let mut jit = Jit::new(&JitConfig::in_line()).unwrap();
+        jit.threshold = 3;
+        let mut machines = [program.machine(seed), program.machine(seed)];
+        let mut stubs = RomStubs::new(&mut machines[0].bus);
+        let [interp_m, jit_m] = &mut machines;
+        jit.sync_all(&mut jit_m.bus);
+
+        let mut rng = Rng(seed ^ 0x5555);
+        for round in 0..400 {
+            if rng.below(6) == 0 && jit_m.cpu.ps & ps::EXCM == 0 {
+                let at = jit_m.cpu.ccount.wrapping_add(1 + rng.below(300));
+                for m in [&mut *jit_m, &mut *interp_m] {
+                    m.cpu.ccompare[0] = at;
+                    interp::recompute_next_timer(&mut m.cpu, &mut m.bus);
+                }
+            }
+            let most = if rng.below(4) == 0 { 20 } else { 600 };
+            let room = 1 + rng.below(most);
+
+            let mut before = String::new();
+            let mut ran = 0;
+            while ran < room {
+                before = full_state(jit_m);
+                let k = jit.run(&mut jit_m.cpu, &mut jit_m.bus, &mut stubs, room - ran);
+                let steps = if k == 0 {
+                    assert_eq!(full_state(jit_m), before, "declining changed state");
+                    interp::step_dispatch_in(&mut jit_m.cpu, &mut jit_m.bus, &mut stubs, room - ran)
+                        .max(1) as u32
+                } else {
+                    k
+                };
+                let end = ran + steps;
+                while ran < end {
+                    let r = interp::step_dispatch_in(
+                        &mut interp_m.cpu,
+                        &mut interp_m.bus,
+                        &mut stubs,
+                        room - ran,
+                    );
+                    ran += r.max(1) as u32;
+                }
+                assert_eq!(ran, end, "case {case} round {round}: dispatch counts");
+                assert_eq!(
+                    full_state(interp_m),
+                    full_state(jit_m),
+                    "case {case} round {round}: {steps} instructions from {before}"
+                );
+                for m in [&mut *interp_m, &mut *jit_m] {
+                    m.cpu.core_handoff = false;
+                }
+            }
+            assert!(!jit_m.cpu.exception, "case {case}: stopped, from {before}");
+        }
+        if let Some(diff) = memory_differs(interp_m, jit_m) {
+            panic!("case {case}: {diff}");
+        }
+        translated += jit.stats.instructions;
+        slow += jit.stats.slow;
+        linked += jit.stats.linked;
+    }
+
+    eprintln!("{translated} instructions translated, {slow} not, {linked} links");
+    assert!(translated > 10_000_000, "only {translated} translated");
+    assert!(linked > 1_000, "only {linked} links");
+}
+
+/// Run both machines for some rounds, comparing them after each.
+fn run_both(jit: &mut Jit, interp_m: &mut Machine, jit_m: &mut Machine, rounds: u32, room: u32) {
+    for round in 0..rounds {
+        let k = jit.run(&mut jit_m.cpu, &mut jit_m.bus, &mut NoHooks, room);
+        if k == 0 {
+            interp::step_dispatch(&mut jit_m.cpu, &mut jit_m.bus, &mut NoHooks);
+        }
+        for _ in 0..k.max(1) {
+            interp::step_dispatch(&mut interp_m.cpu, &mut interp_m.bus, &mut NoHooks);
+        }
+        assert_eq!(full_state(interp_m), full_state(jit_m), "round {round}");
+    }
+    if let Some(diff) = memory_differs(interp_m, jit_m) {
+        panic!("{diff}");
+    }
+}
+
+/// A quiet machine in window 0, windows checked and vectored.
+fn quiet(seed: u64, code: &[u8]) -> Machine {
+    let mut m = machine(seed, code);
+    let cpu = &mut m.cpu;
+    cpu.ar = [DRAM + 0x400; 64];
+    cpu.windowbase = 0;
+    cpu.windowstart = 1;
+    cpu.ps = ps::WOE;
+    cpu.real_window_vectors = true;
+    cpu.lcount = 0;
+    cpu.interrupt = 0;
+    cpu.next_timer_event = u32::MAX;
+    cpu.window_hazard_refresh();
+    m
+}
+
+/// ENTRY into a window that is live overflows. The CALL before it usually
+/// has already, having written to that window; here nothing has.
+#[test]
+fn entry_into_a_live_window_overflows() {
+    // ENTRY a1, 32; ADDI.N a2, a2, 1; ADDI.N a2, a2, 1; J to the ADDI.N.
+    let mut code = vec![0x36, 0x41, 0x00, 0x1B, 0x22, 0x1B, 0x22];
+    let j = 6 | (BASE.wrapping_add(3).wrapping_sub(BASE + 7 + 4) & 0x3FFFF) << 6;
+    code.extend_from_slice(&j.to_le_bytes()[..3]);
+
+    for live in 1..=4u32 {
+        let mut jit = Jit::new(&JitConfig::in_line()).unwrap();
+        jit.threshold = 1;
+        let mut machines = [(); 3].map(|_| quiet(17, &code));
+        for (i, m) in machines.iter_mut().enumerate() {
+            m.cpu.ps |= 2 << ps::CALLINC_SHIFT;
+            if i > 0 {
+                m.cpu.windowstart |= 1 << live;
+                m.cpu.window_hazard_refresh();
+            }
+        }
+        let [warm, interp_m, jit_m] = &mut machines;
+        jit.sync_all(&mut warm.bus);
+        jit.run(&mut warm.cpu, &mut warm.bus, &mut NoHooks, 1000);
+        assert!(jit.by_key.contains_key(&BASE), "ENTRY has no trace");
+
+        jit.mark_code_in(&mut jit_m.bus);
+        for m in [&mut *interp_m, &mut *jit_m] {
+            m.cpu.epc[0] = 0;
+        }
+        run_both(&mut jit, interp_m, jit_m, 1, 50);
+        assert_eq!(jit_m.cpu.epc[0] == BASE, live <= 2, "window {live} live");
+    }
+}
+
+/// A hot loop whose store comes to hit its own code, from a pointer to it or
+/// from one in the page before: what runs next is the new code.
+#[test]
+fn stores_to_translated_code_take_effect() {
+    // S32I a5, a2, 0; ADDI a4, a4, 1; J BASE.
+    let code = [
+        0x52, 0x62, 0x00, 0x42, 0xC4, 0x01, 0x86, 0xFD, 0xFF, 0, 0, 0,
+    ];
+    // At BASE + 4: the rest of ADDI a4, a4, 1 becomes ADDI a4, a4, 7.
+    let patch = u32::from_le_bytes([0xC4, 0x07, 0x86, 0xFD]);
+    for offset in [0, 0x3FC] {
+        let mut code = code.to_vec();
+        code[2] = (offset / 4) as u8;
+        let mut jit = Jit::new(&JitConfig::in_line()).unwrap();
+        jit.threshold = 1;
+        let mut machines = [quiet(18, &code), quiet(18, &code)];
+        for m in &mut machines {
+            m.cpu.ar[5] = patch;
+        }
+        let [interp_m, jit_m] = &mut machines;
+        jit.sync_all(&mut jit_m.bus);
+        run_both(&mut jit, interp_m, jit_m, 8, 50);
+        assert!(jit.stats.instructions > 0, "nothing translated");
+
+        for m in [&mut *interp_m, &mut *jit_m] {
+            m.cpu.ar[2] = BASE + 4 - offset;
+            m.cpu.ar[4] = 0;
+        }
+        run_both(&mut jit, interp_m, jit_m, 8, 50);
+        assert!(jit.stats.invalidations > 0, "no trace was dropped");
+        assert_eq!(jit_m.bus.mem.ram_read32(BASE + 4), Some(patch));
+    }
+}
+
+/// An access too far from the pointer it is computed from for the
+/// pointer's page to say where it lies: past the end of the data SRAM, well
+/// into the ROM.
+#[test]
+fn far_offsets_are_looked_up_afresh() {
+    // L32I a3, a2, 0; ADDMI a6, a2, 0x3000; L32I a4, a6, 0; J BASE.
+    let mut code = vec![0x32, 0x22, 0x00, 0x62, 0xD2, 0x30, 0x42, 0x26, 0x00];
+    let j = 6 | (BASE.wrapping_sub(BASE + 9 + 4) & 0x3FFFF) << 6;
+    code.extend_from_slice(&j.to_le_bytes()[..3]);
+
+    let mut jit = Jit::new(&JitConfig::in_line()).unwrap();
+    jit.threshold = 1;
+    let mut machines = [quiet(19, &code), quiet(19, &code)];
+    for m in &mut machines {
+        m.cpu.ar[2] = 0x3FFF_E010;
+        m.bus.mem.load(0x4000_1010, &[1, 2, 3, 4]).unwrap();
+        // What follows the data SRAM in the backing store.
+        m.bus.mem.load(0x4007_1010, &[5, 6, 7, 8]).unwrap();
+    }
+    let [interp_m, jit_m] = &mut machines;
+    jit.sync_all(&mut jit_m.bus);
+    run_both(&mut jit, interp_m, jit_m, 8, 50);
+    assert!(jit.stats.instructions > 0, "nothing translated");
+    assert_eq!(jit_m.cpu.ar[4], 0x0403_0201);
 }

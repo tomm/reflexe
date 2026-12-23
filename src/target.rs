@@ -140,6 +140,10 @@ pub const MEMORY_REGIONS: [MemRegion; 10] = [
     },
 ];
 
+/// The SRAM as the data bus sees it (`sram_data` above): never remapped,
+/// and not executable.
+pub const DATA_SRAM: std::ops::Range<u32> = 0x3FFA_0000..0x4000_0000;
+
 /// RTC slow memory, which the ULP runs from.
 pub const RTC_SLOW_START: u32 = 0x5000_0000;
 
