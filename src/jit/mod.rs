@@ -18,6 +18,7 @@ mod decode;
 mod emit;
 mod helpers;
 mod memory;
+mod orbit;
 mod record;
 mod window;
 mod worker;
@@ -457,6 +458,8 @@ pub struct Jit {
     /// The interpreter is running cold code: until control leaves the
     /// straight line, there is no trace head to look up.
     cold: bool,
+    /// Each core's loops that leave everything as it was.
+    orbits: [orbit::Orbits; 2],
     /// But for this PC: the next checkpoint of the last trace that an event
     /// was too near for. What follows the event soon runs as a trace again,
     /// as events stop traces at their checkpoints, so some start there.
@@ -501,6 +504,7 @@ impl Jit {
             breakpoints: Vec::new(),
             vectors: (0, false),
             cold: false,
+            orbits: Default::default(),
             resume: NO_PC,
         })
     }
@@ -517,6 +521,9 @@ impl Jit {
             return;
         }
 
+        for orbits in &mut self.orbits {
+            orbits.written(&written);
+        }
         let mut dead = Vec::new();
         for line in written {
             if let Some(list) = self.lines.remove(&line) {
@@ -581,6 +588,9 @@ impl Jit {
         self.fast.fill(EMPTY);
         self.evicted_heat.clear();
         self.retries.clear();
+        for orbits in &mut self.orbits {
+            orbits.clear();
+        }
     }
 
     #[cfg(test)]
@@ -715,6 +725,9 @@ impl Jit {
             if !seen.contains(&line) {
                 seen.push(line);
                 bus.mem.mark_code(h);
+                for orbits in &mut self.orbits {
+                    orbits.translated(line);
+                }
                 self.lines.entry(line).or_default().push(idx);
             }
         }
@@ -897,10 +910,18 @@ impl Accel for Jit {
 }
 
 impl Jit {
+    /// What each core's orbits did.
+    pub fn orbit_stats(&self) -> [orbit::OrbitStats; 2] {
+        self.orbits.each_ref().map(|o| o.stats)
+    }
+
     /// Start counting afresh: the stats and the profile, for a window of a
     /// run that begins after warm-up.
     pub fn reset_stats(&mut self) {
         self.stats = JitStats::default();
+        for orbits in &mut self.orbits {
+            orbits.stats = Default::default();
+        }
         if let Some(declines) = &mut self.declines {
             declines.clear();
         }
@@ -981,6 +1002,22 @@ impl Jit {
         hooks: &mut H,
         room: u32,
     ) -> u32 {
+        if bus.mem.code_written() || bus.mem.map_generation() != self.map_generation {
+            self.sync(bus);
+        }
+        let orbits = &mut self.orbits[cpu.core_id as usize & 1];
+        if orbits.due(cpu) {
+            let (mut ran, left) = orbits.go_round(cpu, bus, hooks, room);
+            if ran > 0 {
+                // What is left before the event is no place to begin a trace.
+                let end = ran + left;
+                while ran < end && dispatch_on(cpu, bus, hooks, room, &mut ran) {}
+                self.cold = false;
+                self.resume = NO_PC;
+                return ran;
+            }
+        }
+
         // Traces start where control arrives: the straight line on from a
         // cold PC is cold too.
         if self.cold {
@@ -989,9 +1026,6 @@ impl Jit {
                 return self.decline(Decline::Cold);
             }
             self.cold = false;
-        }
-        if bus.mem.code_written() || bus.mem.map_generation() != self.map_generation {
-            self.sync(bus);
         }
         if self.translator.ready() {
             for done in self.translator.poll() {

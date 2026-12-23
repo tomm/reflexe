@@ -1755,6 +1755,19 @@ fn far_offsets_are_looked_up_afresh() {
 /// single dispatches, which make them all, have it.
 #[test]
 fn skipped_event_passes_change_nothing() {
+    skipped_event_passes(false);
+}
+
+/// The same, with a loop that comes round to where it began: an orbit moved
+/// along must stop where an event pass comes late.
+#[test]
+fn orbits_stop_for_event_passes() {
+    skipped_event_passes(true);
+}
+
+fn skipped_event_passes(orbit: bool) {
+    use crate::stubs::RomStubs;
+
     // WSR.WINDOWSTART a0, for the next access past a3 to fault;
     // ADDI.N a2, a2, 1; ADD.N a3, a3, a2; S32I.N a3, a8, 0;
     // L32I.N a9, a8, 4; ADD.N a9, a9, a3; S32I.N a9, a8, 4;
@@ -1763,6 +1776,46 @@ fn skipped_event_passes_change_nothing() {
         0x00, 0x49, 0x13, 0x1B, 0x22, 0x2A, 0x33, 0x39, 0x08, 0x98, 0x18, 0x3A, 0x99, 0x99, 0x18,
         0x20, 0x70, 0x54, 0x56, 0xA7, 0xFE, 0x92, 0x2D, 0x01, 0x06, 0xF9, 0xFF,
     ];
+    // MOVI.N a14, 7; CALL12 F; J BASE; then, aligned, F: ENTRY a1, 48;
+    // BEQZ.N a2, 1f; ADDI.N a14, a2, -1; CALL12 F; 1: RETW.N.
+    let round = [
+        0x0C, 0x7E, 0xB5, 0x00, 0x00, 0xC6, 0xFD, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x36, 0x61, 0x00,
+        0x8C, 0x32, 0x0B, 0xE2, 0xB5, 0xFF, 0xFF, 0x1D, 0xF0,
+    ];
+    let code: &[u8] = if orbit { &round } else { &code };
+    // As the other, but with MISC2 for the period, counting in MISC3, and
+    // a2 and a3 kept in MISC0 and MISC1: any window may be the one to use.
+    // It sets both timers' alarms again and clears their interrupts, by
+    // literals before the code.
+    let literal = |at: u32, n: u32, t: u32| {
+        let pc = VECBASE + crate::cpu::vecofs::KERNEL_EXC + at;
+        let offset = (BASE - 64 + n * 4).wrapping_sub((pc + 3) & !3) >> 2;
+        (offset & 0xFFFF) << 8 | t << 4 | 1
+    };
+    let sr = |write: u32, n: u32, t: u32| write << 20 | 3 << 16 | n << 8 | t << 4;
+    let round_handler: Vec<u8> = [
+        sr(1, 244, 2),
+        sr(1, 245, 3),
+        sr(0, 234, 2),
+        sr(0, 246, 3),
+        8 << 20 | 2 << 12 | 2 << 8 | 3 << 4,
+        sr(1, 240, 2),
+        sr(0, 247, 2),
+        1 << 16 | 0xC << 12 | 2 << 8 | 2 << 4 | 2,
+        sr(1, 247, 2),
+        literal(27, 0, 2),
+        literal(30, 1, 3),
+        6 << 12 | 2 << 8 | 3 << 4 | 2,
+        9 << 16 | 6 << 12 | 2 << 8 | 3 << 4 | 2,
+        literal(39, 2, 3),
+        0x29 << 16 | 6 << 12 | 2 << 8 | 3 << 4 | 2,
+        sr(0, 244, 2),
+        sr(0, 245, 3),
+        0x00_3000,
+    ]
+    .iter()
+    .flat_map(|w: &u32| w.to_le_bytes()[..3].to_vec())
+    .collect();
     // RSR.CCOUNT a4; ADD.N a5, a5, a4; SLLI a5, a5, 1; ADDI.N a10, a10, 1;
     // S32I.N a12, a11, 0; S32I.N a14, a13, 0; ADD a6, a4, a15;
     // WSR.CCOMPARE0 a6; RFE.
@@ -1778,13 +1831,28 @@ fn skipped_event_passes_change_nothing() {
 
     let new = |seed: u64| {
         let mut rng = Rng(seed);
-        let Machine { cpu, mut bus } = quiet(seed, &code);
+        let Machine { cpu, mut bus } = quiet(seed, code);
         bus.mem
-            .load(VECBASE + crate::cpu::vecofs::KERNEL_EXC, &handler)
+            .load(
+                VECBASE + crate::cpu::vecofs::KERNEL_EXC,
+                if orbit { &round_handler } else { &handler },
+            )
             .unwrap();
-        // Window overflow vectors of just RFWO.
-        for vector in [0x000, 0x080, 0x100] {
-            bus.mem.load(VECBASE + vector, &[0x00, 0x34, 0x00]).unwrap();
+        if orbit {
+            for (offset, vector) in interp::CANONICAL_VECTORS {
+                bus.mem.load(VECBASE + offset, vector).unwrap();
+            }
+            bus.mem.ram_write32(BASE - 64, TIMG0);
+            bus.mem.ram_write32(BASE - 60, TIMER_CONFIG);
+            bus.mem.ram_write32(BASE - 56, 0b11);
+            for at in (DRAM + 0x1000..DRAM + 0x5000).step_by(4) {
+                bus.mem.ram_write32(at, at & !0xFFF | 0x800);
+            }
+        } else {
+            // Window overflow vectors of just RFWO.
+            for vector in [0x000, 0x080, 0x100] {
+                bus.mem.load(VECBASE + vector, &[0x00, 0x34, 0x00]).unwrap();
+            }
         }
         let start = rng.below(1 << 30);
         bus.periph.attach([start; 2]);
@@ -1802,6 +1870,12 @@ fn skipped_event_passes_change_nothing() {
             c.ar[13] = TIMG0 + 0x24 * core;
             c.ar[14] = TIMER_CONFIG;
             c.ar[15] = 500 + rng.below(20_000);
+            if orbit {
+                c.misc[2] = 20_000 + rng.below(20_000);
+                c.ccompare[0] = start.wrapping_add(c.misc[2]);
+                c.seed_entry_link = false;
+                c.ar = [DRAM + 0x1000 + 0x2000 * core + 0x1800; 64];
+            }
             c
         });
 
@@ -1811,7 +1885,11 @@ fn skipped_event_passes_change_nothing() {
         for core in 0..2u32 {
             let map = DPORT + [0x104, 0x218][core as usize] + (14 + core) * 4;
             let timer = TIMG0 + 0x24 * core;
-            let alarm = 20 + rng.below(300);
+            let alarm = if orbit {
+                50 + rng.below(500)
+            } else {
+                20 + rng.below(300)
+            };
             for (addr, v) in [
                 (map, TIMER_LINES[core as usize]),
                 (TIMG0 + 0x98, 3),
@@ -1829,6 +1907,7 @@ fn skipped_event_passes_change_nothing() {
     };
 
     let mut overdue = 0;
+    let (mut moves, mut late) = (0, 0);
     for case in 0..40u64 {
         let seed = 0x9E37_79B9_7F4A_7C15 ^ (case * 0x1_0001);
         let mut rng = Rng(seed ^ 0x3333);
@@ -1838,10 +1917,15 @@ fn skipped_event_passes_change_nothing() {
         let mut plain = new(seed);
         let mut jitted = new(seed);
         jit.sync_all(&mut jitted.1);
+        let mut hooks = RomStubs::new(&mut single.1);
 
-        for round in 0..600 {
+        for round in 0..if orbit { 1500 } else { 600 } {
             let core = round & 1;
-            let most = [50, 1000, 20_000][rng.below(3) as usize];
+            let most = match rng.below(3) {
+                0 => 50,
+                1 if !orbit => 1000,
+                _ => 20_000,
+            };
             let mut room = 1 + rng.below(most) as i32;
             let (cpus, bus) = &mut single;
 
@@ -1852,18 +1936,21 @@ fn skipped_event_passes_change_nothing() {
             if rng.below(2) == 0 && (1..50_000).contains(&due) {
                 room = due;
             }
-            for _ in 0..room {
-                let r = interp::step_dispatch(&mut cpus[core], bus, &mut NoHooks);
-                assert_eq!(r, 0, "case {case} round {round}");
+            let mut ran = 0;
+            while ran < room {
+                let left = (room - ran) as u32;
+                let r = interp::step_dispatch_in(&mut cpus[core], bus, &mut hooks, left);
+                assert!(r >= 0, "case {case} round {round}");
+                ran += r.max(1);
             }
             let c = &cpus[core];
             overdue += (c.next_timer_event.wrapping_sub(c.ccount) as i32 <= 0) as u32;
 
             let (cpus, bus) = &mut plain;
-            let ran = interp::run(&mut cpus[core], bus, &mut NoHooks, room);
+            let ran = interp::run(&mut cpus[core], bus, &mut hooks, room);
             assert_eq!(ran, room, "case {case} round {round}");
             let (cpus, bus) = &mut jitted;
-            let ran = interp::run_accel(&mut cpus[core], bus, &mut NoHooks, &mut jit, room);
+            let ran = interp::run_accel(&mut cpus[core], bus, &mut hooks, &mut jit, room);
             assert_eq!(ran, room, "case {case} round {round}, JIT");
 
             let state = |(cpus, bus): &([Cpu; 2], Bus)| {
@@ -1879,7 +1966,7 @@ fn skipped_event_passes_change_nothing() {
                     c.epc[0],
                     c.interrupt,
                     c.next_timer_event,
-                    &c.ar[..16],
+                    c.ar,
                     p.cores.each_ref().map(|link| link.lines),
                     [&p.event_clock, &p.timg_clock].map(|c| c.peek(p.ccounts())),
                 )
@@ -1893,9 +1980,23 @@ fn skipped_event_passes_change_nothing() {
             );
         }
         for c in &single.0 {
-            assert!(c.ar[10] > 100, "case {case}: only {} interrupts", c.ar[10]);
+            let interrupts = if orbit { c.misc[3] } else { c.ar[10] };
+            let enough = if orbit { 10 } else { 100 };
+            assert!(
+                interrupts > enough,
+                "case {case}: only {interrupts} interrupts"
+            );
         }
         assert!(jit.stats.instructions > 0, "nothing translated");
+        for stats in jit.orbit_stats() {
+            moves += stats.moves;
+            late += stats.late;
+        }
+    }
+    if orbit {
+        eprintln!("{moves} moves along orbits, {late} up to a late event pass");
+        assert!(moves > 1000, "only {moves} moves along an orbit");
+        assert!(late > 50, "only {late} of them to a late event pass");
     }
     assert!(
         overdue > 100,
@@ -2027,3 +2128,356 @@ fn rotw_may_come_to_a_dead_window() {
         }
     }
 }
+
+/// A main loop that polls: functions that call each other, each leaving
+/// everything as the last turn did while the words they look at stay the
+/// same. `movis`: where in the code are MOVIs to change.
+struct Poller {
+    program: Program,
+    movis: Vec<u32>,
+}
+
+/// Words that a [`Poller`] looks at, from DRAM + 0x100: flags, a count, a
+/// pointer, and a lock. It stores from SCRATCH on.
+const FLAGS: u32 = 4;
+const COUNT: u32 = 4;
+const POINTER: u32 = 5;
+const LOCK: u32 = 6;
+const SCRATCH: u32 = 8;
+
+impl Poller {
+    fn new(seed: u64) -> Poller {
+        let program = Program {
+            rng: Rng(seed),
+            code: Vec::new(),
+        };
+        let mut p = Poller {
+            program,
+            movis: Vec::new(),
+        };
+        for me in 0..FUNCTIONS {
+            p.program.code.resize((me * SPACE) as usize, 0);
+            if me > 0 {
+                let frame = 6 + p.program.rng.below(4) * 2;
+                p.program.put(frame << 12 | 1 << 8 | 0x36, 3);
+            }
+            let start = p.program.pc();
+            for _ in 0..2 + p.program.rng.below(5) {
+                if p.program.pc() - start < SPACE - 0xA0 {
+                    p.statement(0);
+                }
+            }
+
+            // Calls deep enough for the windows to run out.
+            if me + 1 < FUNCTIONS {
+                let n = 1 + p.program.rng.below(3);
+                p.program
+                    .put(1 << 8 | 1 << 4 | (n * 4 + 2) << 12 | 2 << 20, 3);
+                p.program.call(n, function(me + 1));
+            }
+            if me > 0 {
+                // Now and then the last loses its call size from a0: SLLI
+                // a0, a0, 2; SRLI a0, a0, 2.
+                if me == FUNCTIONS - 1 && p.program.rng.below(8) == 0 {
+                    p.program.put(1 << 20 | 1 << 16 | 14 << 4, 3);
+                    p.program.put(4 << 20 | 1 << 16 | 2 << 8, 3);
+                }
+                p.program.put(0xF01D, 2);
+            } else {
+                let offset = BASE.wrapping_sub(p.program.pc() + 4) & 0x3FFFF;
+                p.program.put(offset << 6 | 6, 3);
+            }
+            assert!(
+                p.program.code.len() <= ((me + 1) * SPACE) as usize,
+                "too long"
+            );
+        }
+        p
+    }
+
+    fn movi(&mut self, d: u32) {
+        let imm = self.program.rng.below(128);
+        self.movis.push(self.program.pc());
+        self.program.put(imm << 16 | 0xA << 12 | d << 4 | 2, 3);
+    }
+
+    /// Something for a function to do, with a2 to a7.
+    fn statement(&mut self, depth: u32) {
+        let load = |t: u32, s: u32, imm: u32, r: u32| imm << 16 | r << 12 | s << 8 | t << 4 | 2;
+        let sr = |op2: u32, n: u32, t: u32| op2 << 20 | 3 << 16 | n << 8 | t << 4;
+        let rrr = |op2: u32, op1: u32, d: u32, s: u32, t: u32| {
+            op2 << 20 | op1 << 16 | d << 12 | s << 8 | t << 4
+        };
+        let (d, s, t) = {
+            let at = self.program.rng.below(6);
+            (2 + at, 2 + (at + 1) % 6, 2 + (at + 2) % 6)
+        };
+        let flag = self.program.rng.below(FLAGS);
+        let scratch = SCRATCH + self.program.rng.below(16);
+        let kind = self.program.rng.below(16);
+        let p = &mut self.program;
+        match kind {
+            // A word that may change, and sums of it, stored: s has the
+            // base from here on.
+            0 | 1 => {
+                p.l32r(s, FUNCTIONS);
+                p.put(load(d, s, COUNT, 2), 3);
+                for _ in 0..1 + p.rng.below(3) {
+                    let imm = p.rng.below(256);
+                    let shift = 1 + p.rng.below(15);
+                    let w = match p.rng.below(9) {
+                        0 => load(d, d, imm, 0xC),
+                        1 => load(d, d, imm, 0xD),
+                        2 => rrr(8 + p.rng.below(8), 0, d, d, d),
+                        3 => rrr(1 + p.rng.below(3), 0, d, d, s),
+                        // EXTUI, SRLI, SRAI, SLLI.
+                        4 => rrr(imm & 15, 4, d, shift, d),
+                        5 => rrr(4, 1, d, shift, d),
+                        6 => rrr(2 + (imm & 1), 1, d, shift, d),
+                        7 => rrr(imm & 1, 1, d, d, 16 - shift),
+                        // MOVEQZ, MOVNEZ, MOVLTZ, MOVGEZ.
+                        _ => rrr(8 + (imm & 3), 3, d, s, d),
+                    };
+                    p.put(w, 3);
+                }
+                let r = 4 + p.rng.below(3);
+                let imm = [scratch * 4 + p.rng.below(4), scratch * 2, scratch][r as usize - 4];
+                p.put(load(d, s, imm, r), 3);
+            }
+            // Part of such a word, signed or not.
+            2 => {
+                p.l32r(s, FUNCTIONS);
+                let r = [0, 1, 9][p.rng.below(3) as usize];
+                let imm = if r == 0 { COUNT * 4 } else { COUNT * 2 };
+                p.put(load(d, s, imm, r), 3);
+                p.put(load(d, s, scratch, 6), 3);
+            }
+            // Something done only while a flag, or the count, is so.
+            3..=5 if depth < 2 => {
+                p.l32r(s, FUNCTIONS);
+                let word = if kind == 5 { COUNT } else { flag };
+                p.put(load(d, s, word, 2), 3);
+                self.movi(t);
+                let at = self.program.code.len();
+                self.program.put(0, 3);
+                for _ in 0..1 + self.program.rng.below(2) {
+                    self.statement(depth + 1);
+                }
+                let p = &mut self.program;
+                let over = (p.code.len() - at) as u32 - 4;
+                let bits = p.rng.below(16);
+                let w = match p.rng.below(4) {
+                    // BEQZ and the rest; BEQI; BLTUI.
+                    0 => over << 12 | d << 8 | (bits & 3) << 6 | 0x16,
+                    1 => over << 16 | bits << 12 | d << 8 | (bits & 3) << 6 | 0x26,
+                    2 => over << 16 | bits << 12 | d << 8 | (2 | bits & 1) << 6 | 0x36,
+                    _ => over << 16 | bits << 12 | d << 8 | t << 4 | 7,
+                };
+                assert!(over < 128, "too far");
+                p.code[at..at + 3].copy_from_slice(&w.to_le_bytes()[..3]);
+            }
+            // Through a pointer that may change.
+            6 => {
+                p.l32r(s, FUNCTIONS);
+                p.put(load(d, s, POINTER, 2), 3);
+                p.put(load(t, d, flag, 2), 3);
+                p.put(load(t, s, scratch, 6), 3);
+            }
+            // Bits set or cleared in a byte of the frame that nobody set.
+            7 => {
+                let at = p.rng.below(12);
+                p.put(load(d, 1, at, 0), 3);
+                self.movi(t);
+                let p = &mut self.program;
+                let op2 = 1 + p.rng.below(2);
+                p.put(rrr(op2, 0, d, d, t), 3);
+                p.put(load(d, 1, at, 4), 3);
+            }
+            // A register that nobody set, in the frame or elsewhere.
+            8 => {
+                p.put(load(d, 1, flag, 6), 3);
+                p.put(load(s, 1, flag, 2), 3);
+                p.put(rrr(2, 0, t, s, s), 3);
+            }
+            9 => {
+                p.put(sr(0, 209, d), 3);
+                if flag & 1 == 0 {
+                    p.put(load(d, 1, flag, 6), 3);
+                }
+                p.put(sr(1, 209 + 35 * (flag >> 1), d), 3);
+            }
+            // A critical section.
+            10 | 11 if depth == 0 => {
+                p.put(6 << 12 | (p.rng.0 as u32 % 6) << 8 | d << 4, 3);
+                self.statement(2);
+                // Reload what the statement may have changed: PS.WOE.
+                let p = &mut self.program;
+                // Rarely, that goes wrong, and windows spill without vectors.
+                let level = if p.rng.below(24) == 0 { 0 } else { 1 };
+                p.put(level << 12 | d << 8 | 0xC, 2);
+                p.put(1 << 16 | d << 12 | d << 8 | (32 - 18) << 4, 3);
+                p.put(sr(1, 230, d), 3);
+            }
+            // A lock taken and given back.
+            12 => {
+                p.l32r(s, FUNCTIONS);
+                p.put(0xA << 12 | 7 << 16 | d << 4 | 2, 3);
+                p.put(sr(1, 12, d), 3);
+                p.put(0xA << 12 | 9 << 16 | t << 4 | 2, 3);
+                p.put(load(t, s, LOCK, 0xE), 3);
+                p.put(load(t, s, scratch, 6), 3);
+                p.put(load(d, s, LOCK, 6), 3);
+            }
+            // A zero-overhead loop.
+            13 if depth == 0 => {
+                p.put((2 + flag) << 16 | 0xA << 12 | d << 4 | 2, 3);
+                p.put(3 << 16 | 8 << 12 | d << 8 | 0x76, 3);
+                p.put(load(s, 0, flag, 0xA), 3);
+                p.put(0x20F0, 3);
+            }
+            // SAR and a funnel shift.
+            14 => {
+                self.movi(d);
+                self.movi(s);
+                let p = &mut self.program;
+                p.put(4 << 20 | flag << 12 | s << 8, 3);
+                let op2 = 8 + p.rng.below(4);
+                p.put(rrr(op2, 1, t, d, s), 3);
+            }
+            _ => self.movi(d),
+        }
+    }
+}
+
+/// Polling loops, moved along as orbits while other things change now and
+/// then: the words they look at, registers and words they only carry about,
+/// their code, and what a timer interrupt does.
+#[test]
+fn orbits_match_the_interpreter() {
+    use crate::stubs::RomStubs;
+
+    let mut stats = orbit::OrbitStats::default();
+    let mut going = 0;
+    for case in 0..CASES {
+        let seed = 0x0F1E_2D3C_4B5A_6978 ^ (case * 0x1_0000_0001_0001);
+        let poller = Poller::new(seed);
+        let mut jit = Jit::new(&JitConfig::in_line()).unwrap();
+        jit.threshold = 3;
+        let words = DRAM + 0x100;
+        let mut machines = [0, 1].map(|_| {
+            let mut m = poller.program.machine(seed);
+            for i in 0..FLAGS {
+                m.bus.mem.ram_write32(words + i * 4, i & 1);
+            }
+            m.bus.mem.ram_write32(words + COUNT * 4, 100);
+            m.bus.mem.ram_write32(words + POINTER * 4, words);
+            m.bus.mem.ram_write32(words + LOCK * 4, 7);
+            m
+        });
+        let mut stubs = RomStubs::new(&mut machines[0].bus);
+        let [interp_m, jit_m] = &mut machines;
+        jit.sync_all(&mut jit_m.bus);
+
+        let mut rng = Rng(seed ^ 0x5555);
+        for round in 0..ROUNDS {
+            let room = 1 + rng.below(if rng.0 & 0x300 == 0 { 300 } else { 30_000 });
+            let (kind, at, value) = (rng.below(24), rng.below(256), rng.next() as u32);
+            for m in [&mut *jit_m, &mut *interp_m] {
+                let cpu = &mut m.cpu;
+                match kind {
+                    0..=3 => {
+                        let count = m.bus.mem.ram_read32(words + COUNT * 4).unwrap();
+                        m.bus.write32(words + COUNT * 4, count.wrapping_add(1));
+                    }
+                    4 => m.bus.write32(words + COUNT * 4, value),
+                    5 => m.bus.write32(words + (at % FLAGS) * 4, value & 1),
+                    6 => m.bus.write32(words + POINTER * 4, words + (at & 12)),
+                    // The stack, now and then where it is in use.
+                    7 if value & 15 == 0 => {
+                        let below = cpu.a(1).wrapping_sub(16 + at * 4) & !3;
+                        m.bus.write32(below, value);
+                    }
+                    9 => cpu.excsave[0] = value,
+                    10 => cpu.misc[0] = value,
+                    11 | 12 => {
+                        // A register of a window that is not live.
+                        let window = (at / 4) & 15;
+                        let near = |w: u32| cpu.windowstart & 1 << (w & 15) == 0;
+                        if (0..4).all(|i| near(window.wrapping_sub(i))) {
+                            cpu.ar[(at & 63) as usize] = value;
+                        }
+                    }
+                    13 => {
+                        let window = (at & 15) as usize;
+                        cpu.window_callsize[window] = 1 + (value % 3) as u8;
+                    }
+                    14..=17 if cpu.ps & ps::EXCM == 0 => {
+                        cpu.ccompare[0] = cpu.ccount.wrapping_add(1 + value % 20_000);
+                        interp::recompute_next_timer(cpu, &mut m.bus);
+                    }
+                    18 if value & 0x100 == 0 && !poller.movis.is_empty() => {
+                        let movi = poller.movis[at as usize % poller.movis.len()];
+                        m.bus.write8(movi + 2, value as u8 & 127);
+                    }
+                    _ => {}
+                }
+            }
+
+            let mut ran = 0;
+            while ran < room {
+                let k = jit.run(&mut jit_m.cpu, &mut jit_m.bus, &mut stubs, room - ran);
+                let steps = if k == 0 {
+                    interp::step_dispatch_in(&mut jit_m.cpu, &mut jit_m.bus, &mut stubs, room - ran)
+                        .max(1) as u32
+                } else {
+                    k
+                };
+                let end = ran + steps;
+                while ran < end {
+                    let r = interp::step_dispatch_in(
+                        &mut interp_m.cpu,
+                        &mut interp_m.bus,
+                        &mut stubs,
+                        room - ran,
+                    );
+                    ran += r.max(1) as u32;
+                }
+                assert_eq!(ran, end, "case {case} round {round}: dispatch counts");
+                if steps > 100 || ran >= room {
+                    let what = format!("case {case} round {round}, {steps} instructions");
+                    assert_eq!(full_state(interp_m), full_state(jit_m), "{what}");
+                    assert_eq!(interp_m.cpu.excsave, jit_m.cpu.excsave, "{what}");
+                    assert_eq!(interp_m.cpu.misc, jit_m.cpu.misc, "{what}");
+                }
+                for m in [&mut *interp_m, &mut *jit_m] {
+                    m.cpu.core_handoff = false;
+                }
+            }
+            for at in (DRAM..DRAM + 0x5000).step_by(4) {
+                let [a, b] = [&interp_m, &jit_m].map(|m| m.bus.mem.ram_read32(at));
+                assert_eq!(a, b, "case {case} round {round}: {at:#x}");
+            }
+            if jit_m.cpu.exception {
+                break;
+            }
+        }
+        if let Some(diff) = memory_differs(interp_m, jit_m) {
+            panic!("case {case}: {diff}");
+        }
+        let s = jit.orbit_stats()[jit_m.cpu.core_id as usize];
+        going += (s.moves > 0) as u64;
+        stats.cycles += s.cycles;
+        stats.moves += s.moves;
+        stats.recorded += s.recorded;
+        stats.tries += s.tries;
+        stats.adapted += s.adapted;
+    }
+
+    eprintln!("{going} of {CASES} programs in orbits: {stats:?}");
+    assert!(going > CASES / 2, "only {going} programs came to orbits");
+    assert!(stats.moves > 1000, "only {stats:?}");
+    assert!(stats.adapted > 200, "only {stats:?}");
+}
+
+const CASES: u64 = 80;
+const ROUNDS: u32 = 300;

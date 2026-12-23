@@ -471,6 +471,31 @@ impl Memory {
         }
     }
 
+    /// The word at an arena offset, if there is one.
+    #[inline(always)]
+    pub fn word_at(&self, h: u32) -> Option<u32> {
+        let bytes = self.arena.get(h as usize..h as usize + 4)?;
+        Some(u32::from_le_bytes(bytes.try_into().unwrap()))
+    }
+
+    /// Whether the words at these arena offsets have these values.
+    #[inline]
+    pub fn words_are(&self, at: &[u32], values: &[u32]) -> bool {
+        let differ = |(&h, &v): (&u32, &u32)| {
+            let word = &self.arena[h as usize..h as usize + 4];
+            u32::from_le_bytes(word.try_into().unwrap()) ^ v
+        };
+        at.iter().zip(values).map(differ).fold(0, |a, b| a | b) == 0
+    }
+
+    /// Set the words at these arena offsets, none of them translated code.
+    #[inline]
+    pub fn set_words(&mut self, at: &[u32], values: &[u32]) {
+        for (&h, &v) in at.iter().zip(values) {
+            self.arena[h as usize..h as usize + 4].copy_from_slice(&v.to_le_bytes());
+        }
+    }
+
     #[inline(always)]
     fn host_range(&self, addr: u32, len: usize) -> Option<usize> {
         let in_page = (addr & 0xFFF) as usize + len <= PAGE_SIZE as usize;

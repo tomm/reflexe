@@ -1446,6 +1446,52 @@ ABI takes any absolute firmware path, not only one starting with `/`.
 - Speed was measured on Linux x64 only. On Windows the ABI cannot ask the
   host to shut down when a scripted run ends (it sends SIGTERM).
 
+#### Orbits: idle at 10x (2026-12-23)
+
+Step 2's collapse of polling loops, in a general form (`src/jit/orbit.rs`).
+Idle, core 0 goes round the firmware's `processLoop`, 2,982 cycles a turn,
+and each turn ends in exactly the state it began in.
+
+- The interpreter runs a turn while it is logged: each step's cycles, the
+  registers it changes and the words it reads and writes. If the CPU and all
+  those words come round to where they were, it is an orbit.
+- Later, at any step of an orbit, with every register and word as the orbit
+  has it and no interrupt waiting, the machine moves along to the last step
+  before the next event or the end of the batch. The state there is known.
+- What is not an orbit: a turn that reads CCOUNT or a device, runs a helper,
+  or spills windows without vectors (PS.WOE clear).
+- A step whose dispatch does not look at the timers, a window fault, makes an
+  event pass due just then late. A move stops before such a pass
+  (`count_unchecked`).
+- Words that change now and then (the tick count, the frame counter) and
+  registers that calls only save and restore are inputs. What comes of them is
+  kept as formulas, with guards for the branches they decide, and is worked
+  out again when they have changed.
+- A task may come back from a context switch in another window, so each core
+  keeps up to 24 orbits.
+
+| Gcycles per emulated second | before | after | flexe | flexe / after |
+|-|-|-|-|-|
+| Idle | 0.926 | 0.666 | 7.241 | 10.87 |
+| Busy | 0.957 | 0.982 | 6.083 | 6.19 |
+
+(Scenario 2.15 to 2.16, first frame 0.41 to 0.45. Runs differ by up to about
+5%, so whether busy and the first frame are really slower is not known.)
+
+Learned:
+
+- Most of the work was in what a turn carries about without using: EXCSAVE1,
+  the windows' call sizes, uninitialised stack words that a bit-field store
+  half fills. Without inputs for these, each tick needed a new recording, and
+  idle was at 4 to 5 Gcycles.
+- `orbits_match_the_interpreter` found an older bug in traces: a chain of
+  RETWs all the way round the 16 windows took the one it began in, already
+  returned from, for live. Traces have been wrong there since 0.2.0. Neither
+  the suite nor `--check-trace` had shown it.
+- Mutations: 12 of the 13 that programs can reach are caught. The other, RETW
+  without a call size, `target` already keeps out of recordings. Three more
+  checks are only for code that changes itself in ways no test does.
+
 #### Working notes for a new session
 
 - Build with `cargo build --release`. The benchmark and the golden test
@@ -1486,8 +1532,8 @@ ABI takes any absolute firmware path, not only one starting with `/`.
   `perf record -D -1 --control fd:8,9 -e cycles:u -c 100003 -o OUT target/release/reflexe-agon --firmware FW --uart2-in IN --seconds 7 --from 5 --perf-ctl CTL,ACK 8<>CTL 9<>ACK`,
   with CTL and ACK made by `mkfifo`. The idle input is the 4 bytes
   `17 00 80 01`; busy is `python3 tools/bench/steady.py DIR 400`.
-- `REFLEXE_JIT_PROFILE=1` with `--from 5` gives the window's interpreter
-  dispatches by reason, and the top PCs with their reasons.
+- `REFLEXE_JIT_PROFILE=1` with `--from 5` gives what the window's orbits did,
+  its interpreter dispatches by reason, and the top PCs with their reasons.
 - Guest symbols: `agon-vdp/.pio/build/esp32dev/firmware.elf`, with
   `~/.platformio/packages/toolchain-xtensa-esp32/bin/xtensa-esp32-elf-addr2line -f -C`
   (and `objdump -d` from the same place). A block's perf symbol is

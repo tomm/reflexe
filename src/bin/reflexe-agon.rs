@@ -234,6 +234,7 @@ fn run() -> Result<ExitCode, Error> {
             s.flushes
         );
         if let Some(top) = jit.top_declines(40) {
+            eprintln!("reflexe-agon: orbits of each core: {:?}", jit.orbit_stats());
             eprintln!(
                 "reflexe-agon: JIT made {} links; {} instructions run for traces that could not",
                 s.linked, s.slow

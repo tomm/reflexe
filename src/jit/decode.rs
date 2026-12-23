@@ -76,7 +76,7 @@ pub enum Sar {
 }
 
 /// A condition on a register, for conditional moves.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Test {
     Eqz,
     Nez,
@@ -93,7 +93,7 @@ pub enum Skip {
     NotPositive,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Cond {
     /// Register against zero.
     Zero(u8, Test),

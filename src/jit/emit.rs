@@ -2601,7 +2601,11 @@ impl<'a> Emitter<'a> {
             let ws2 = b.ins().bor(ws, ws2);
             let wb0 = self.wb0(b);
             let around = b.ins().ushr(ws2, wb0);
-            let around = b.ins().band_imm_u(around, between as i64);
+            // One returned from in the trace is not live, if the returns have
+            // come right round to it.
+            let around = b
+                .ins()
+                .band_imm_u(around, (between & !self.st.ws_clear) as i64);
             let other = b.ins().icmp_imm_u(IntCC::NotEqual, around, bit as i64);
             self.exit_if(b, other, |e, b| e.exit_retw(b, i));
             self.st.live |= bit;

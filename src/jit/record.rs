@@ -28,7 +28,7 @@ pub struct Recording {
 
 /// Where an instruction about to run must go, if not on to the next: None if
 /// it cannot be told.
-fn target(cpu: &Cpu, insn: &Insn) -> Option<u32> {
+pub(super) fn target(cpu: &Cpu, insn: &Insn) -> Option<u32> {
     match insn.op {
         Op::Branch(_, target) | Op::Loop(_, _, target) | Op::Jump(target) | Op::Call(_, target) => {
             Some(target)
@@ -41,7 +41,7 @@ fn target(cpu: &Cpu, insn: &Insn) -> Option<u32> {
 }
 
 /// Whether the CPU has just faulted into a window vector at `pc`.
-fn in_window_vector(cpu: &Cpu, pc: u32) -> bool {
+pub(super) fn in_window_vector(cpu: &Cpu, pc: u32) -> bool {
     let vector = cpu.pc.wrapping_sub(cpu.vecbase);
     cpu.pc_written
         && ps::excm(cpu.ps)
